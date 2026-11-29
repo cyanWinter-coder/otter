@@ -82,7 +82,7 @@ type cache[K comparable, V any] struct {
 	nodeManager        *node.Manager[K, V]
 	hashmap            *hashmap.Map[K, node.Node]
 	evictionPolicy     *policy[K]
-	timerWheel         *expiration.Wheel
+	timerWheel         *expiration.Scheduler
 	stats              stats.Recorder
 	statsSnapshoter    stats.Snapshoter
 	logger             Logger
@@ -192,7 +192,7 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 	}
 
 	if o.ExpiryCalculator != nil {
-		c.timerWheel = expiration.NewWheel(nodeManager.Kind)
+		c.timerWheel = expiration.NewScheduler(nodeManager.Kind)
 	}
 
 	c.withExpiration = o.ExpiryCalculator != nil
@@ -1832,7 +1832,7 @@ func (c *cache[K, V]) tick() (tick <-chan time.Time, stopTick func()) {
 // maintenance pass is used: an entry that has expired, but that the timer wheel has not reached
 // yet, is reported as expired, as every other path reports it.
 func (c *cache[K, V]) evictNode(n node.Node) bool {
-	return c.removeNode(n, c.maintenanceNanos, removeForSize)
+	return c.removeNode(n, c.maintenanceNanos, removeForSize, false)
 }
 
 // expireNode is called by the timer wheel for a node whose expiration time has passed, and
@@ -1840,7 +1840,8 @@ func (c *cache[K, V]) evictNode(n node.Node) bool {
 // taken, and a writer can update the node in place in between, extending its lifetime. Such a
 // node stays in the cache, and the wheel schedules it again.
 func (c *cache[K, V]) expireNode(n node.Node, nowNanos int64) bool {
-	if !c.removeNode(n, nowNanos, removeExpired) {
+	// The sweep holds the scheduler's mutex, so the removal must use its lock-held path.
+	if !c.removeNode(n, nowNanos, removeExpired, true) {
 		return false
 	}
 	c.makeDead(n)
@@ -1851,8 +1852,9 @@ func (c *cache[K, V]) expireNode(n node.Node, nowNanos int64) bool {
 // had already left the table (it was replaced or removed, and that is reported by the mutation
 // that did it).
 // It returns false if n is kept, as described by removal. The caller unlinks n from the eviction
-// policy.
-func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemoval) bool {
+// policy. wheelLocked reports that the call runs inside the scheduler's sweep callback, which
+// already holds the scheduler mutex: the wheel is then touched only through its lock-held methods.
+func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemoval, wheelLocked bool) bool {
 	// Once n has left the table, user code may call runtime.Goexit: RecordEviction, which counts
 	// the removal, OnDeletion, or the executor OnDeletion is submitted to. Then the caller never
 	// unlinks n, and its walk does not resume, so n is unlinked here. After a Goexit in
@@ -1861,7 +1863,7 @@ func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemova
 	defer func() {
 		if !finished && n.IsRetired() {
 			if c.withExpiration {
-				c.timerWheel.Unschedule(n)
+				c.unschedule(n, wheelLocked)
 			}
 			c.makeDead(n)
 		}
@@ -1872,13 +1874,24 @@ func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemova
 		return false
 	}
 	if c.withExpiration {
-		c.timerWheel.Unschedule(n)
+		c.unschedule(n, wheelLocked)
 	}
 	if deleted != nil {
 		c.notifyDeletionFrom(false, c.nodeManager.Key(n), c.nodeManager.Value(n), cause)
 	}
 	finished = true
 	return true
+}
+
+// unschedule removes n from the timer wheel. wheelLocked reports that the scheduler mutex is
+// already held by the sweep that this removal runs in, so it takes the lock-held path instead of
+// locking the non-reentrant mutex a second time.
+func (c *cache[K, V]) unschedule(n node.Node, wheelLocked bool) {
+	if wheelLocked {
+		c.timerWheel.UnscheduleLocked(n)
+		return
+	}
+	c.timerWheel.Unschedule(n)
 }
 
 // current returns the key's node for n, a node that an iteration found before it reports it:
@@ -2371,6 +2384,13 @@ func (c *cache[K, V]) StopAllGoroutines() bool {
 		stopped = true
 	})
 	<-c.done
+	if stopped && c.withExpiration {
+		// The periodic goroutine has returned by the time done is closed, so no sweep is in
+		// flight. Close only unlinks nodes and empties the generation table and never takes the
+		// eviction lock, so it is safe to call from an iteration that still holds it. Afterwards
+		// no expiration callback can run or touch the statistics.
+		c.timerWheel.Close()
+	}
 	return stopped
 }
 

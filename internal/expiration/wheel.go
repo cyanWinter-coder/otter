@@ -53,6 +53,12 @@ type Wheel struct {
 	time   uint64
 	offset uintptr
 	kind   *node.Kind
+	// relink re-arms a node that a sweep detached but did not expire (the expire callback kept it,
+	// or the sweep was interrupted by a panic). It defaults to scheduling the node by its current
+	// expiration time, and a Scheduler overrides it so that re-arming keeps the node's generation
+	// instead of silently starting an untracked event. It must never fail to link a live node:
+	// otherwise the node would be lost until its key is written again.
+	relink func(n node.Node, p unsafe.Pointer)
 }
 
 // toWheel converts a time of the cache's clock to the wheel's units. The wheel counts in uint64,
@@ -79,6 +85,7 @@ func NewWheel(kind *node.Kind) *Wheel {
 		offset: kind.ExpLinksOffset(),
 		kind:   kind,
 	}
+	w.relink = w.schedule
 	for i := 0; i < len(w.wheel); i++ {
 		w.wheel[i] = make([]unsafe.Pointer, buckets[i])
 		for j := 0; j < len(w.wheel[i]); j++ {
@@ -229,15 +236,15 @@ func (w *Wheel) sweepBucket(root unsafe.Pointer, expire func(n node.Node, nowNan
 		if completed {
 			return
 		}
-		w.schedule(w.kind.FromPointer(p), p)
+		w.relink(w.kind.FromPointer(p), p)
 		for next != root {
 			rest := next
 			l := w.links(rest)
 			next = l.Next
-			// still linked into the detached chain, which schedule must not unlink it from
+			// still linked into the detached chain, which relink must not unlink it from
 			l.Prev = nil
 			l.Next = nil
-			w.schedule(w.kind.FromPointer(rest), rest)
+			w.relink(w.kind.FromPointer(rest), rest)
 		}
 	}()
 
@@ -251,7 +258,7 @@ func (w *Wheel) sweepBucket(root unsafe.Pointer, expire func(n node.Node, nowNan
 		// expired at its deadline, as HasExpired reports it
 		expired := toWheel(n.ExpiresAt()) <= w.time
 		if !expired || !expire(n, fromWheel(w.time)) {
-			w.schedule(n, p)
+			w.relink(n, p)
 		}
 
 		p = next

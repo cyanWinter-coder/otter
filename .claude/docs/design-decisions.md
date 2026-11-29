@@ -87,6 +87,23 @@ Audits read this file **after** recording their findings (Phase 1.5 of the audit
   the values bitwise (Go does not keep padding bytes, so copies of a padded struct differ), and
   undoing the CAS after the fact, which broke updates that keep the deadline and needed a
   write-buffer task that can block a read under a bucket lock.
+- **Every deadline update is its own generation in `expiration.Scheduler`.** The wheel itself
+  stores only bucket links; the scheduler keeps a per-node generation in a separate table. Each
+  `Schedule` (a write, an access, a `SetExpiresAfter`, a reconciled in-place change) takes a new
+  generation and moves the node's single link, so the wheel never holds two tasks for one key and
+  cannot grow with the update rate. A sweep fires the user callback only while the event's
+  generation is still current: a newer update, an `Unschedule` (replacement/invalidation) or a
+  `Close` invalidates the generations before it, and a stale event is detached without running
+  the callback or touching the stats. Switching a key from write-TTL to access-TTL therefore
+  cannot let the old, earlier deadline remove the new value. A callback that declines a node whose
+  deadline moved later re-arms it under the *same* generation, and a panic-interrupted sweep does
+  too (the wheel's `relink` hook), so one update expires at most once. `Close` is reached through
+  `StopAllGoroutines` and takes only the scheduler's own mutex, never `evictionMutex`, because
+  `StopAllGoroutines` may run while an iteration holds that lock; afterwards no expiration
+  callback can run, which makes close, cancellation and a deadline reached at the sweep converge
+  on the same terminal state. The lock order is `evictionMutex` → scheduler mutex, and the
+  expiration callback runs while the scheduler mutex is held, so its removal uses
+  `UnscheduleLocked` rather than the non-reentrant `Unschedule`.
 
 ## In-place updates
 
