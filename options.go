@@ -79,6 +79,12 @@ type Options[K comparable, V any] struct {
 	// As the cache size grows close to the maximum, the cache evicts entries that are less likely to be used again.
 	// For example, the cache may evict an entry because it hasn't been used recently or very often.
 	//
+	// A write whose value weighs more than this maximum on its own is refused atomically: it changes
+	// nothing, an existing entry is left untouched and no deletion listener is called. Set and
+	// SetIfAbsent report ok=false, Compute reports the entry as it was, and a load whose value is
+	// refused is not cached. A size-bounded cache (MaximumSize) does not do this: every entry there
+	// weighs one.
+	//
 	// NOTE: weight is only used to determine whether the cache is over capacity; it has no effect
 	// on selecting which entry should be evicted next.
 	MaximumWeight uint64

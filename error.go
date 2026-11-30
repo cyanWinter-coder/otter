@@ -14,6 +14,10 @@ const (
 	// NOTE: this only applies to Cache.Get/Cache.Refresh/Loader.Load/Loader.Reload. For Cache.BulkGet/Cache.BulkRefresh,
 	// this works implicitly if you return a map without the key.
 	ErrNotFound strError = "otter: the entry was not found in the data source"
+
+	// ErrClosed is returned by operations that need to write to a cache closed with Cache.Close.
+	// Reads on a closed cache still work.
+	ErrClosed strError = "otter: the cache is closed"
 )
 
 // errLoaderExited is the error of a load whose loader called runtime.Goexit.

@@ -17,6 +17,18 @@ in another order.
 `hashmap.Get` takes no lock: it reads bucket slots atomically. Readers therefore see a node
 that a writer may be changing or replacing at that moment.
 
+Two pieces of write state are lock-free rather than guarded by these mutexes:
+
+- `closed` is an `atomic.Bool` that every writer loads before taking a bucket lock. `Close` is
+  its only writer; a write that loads a set flag returns without touching the table. Reads never
+  load it.
+- `pendingReplacement` is a `sync.Map` of per-node queues of the `OnDeletion` events of values
+  replaced in place. A queue has its own mutex: the writer appends under the key's bucket lock,
+  and maintenance drains it under `evictionMutex`. It is a separate lock on purpose—maintenance
+  can run on the writer's own goroutine (a caller-runs executor or a full write buffer), so a lock
+  in the cache's mutex order could be taken again there. `retire` flushes a node's queue when the
+  node leaves the table.
+
 ## Node lifecycle
 
 `alive` → `retired` → `dead`, never backwards.
@@ -105,7 +117,10 @@ Every change decided from a key's current value (`set`, `doCompute`, `Invalidate
 3. After the lock is released, `publish` (`afterWrite` for a write, `afterDelete` for a
    removal):
    - in place: an access through the read buffer, plus a `reconcileReason` task if the weight
-     changed;
+     changed. The `OnDeletion` event of the value an in-place update replaced is not sent by the
+     writer: it is held in `pendingReplacement` and sent by the maintenance that replays the
+     node's reconcile task, or flushed from `retire` when the node leaves the table first, so it
+     is ordered with the node's eviction or expiration and every value is reported once;
    - insert: an `addReason` task; replacement: an `updateReason` task;
    - the completion of a refresh is not an access, since the read that started it was one: in
      place it skips the read buffer (the timer wheel reschedules a deadline that moved later

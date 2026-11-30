@@ -28,6 +28,8 @@ If your cache should not grow beyond a certain size, use `Options.MaximumSize`. 
 
 Alternately, if different cache entries have different "weights" -- for example, if your cache values have radically different memory footprints -- you may specify a weight function with `Options.Weigher` and a maximum cache weight with `Options.MaximumWeight`. In addition to the same caveats as `MaximumSize` requires, be aware that weights are computed at entry creation and update time, are static thereafter, and that relative weights are not used when making eviction selections.
 
+A value whose weight is greater than `MaximumWeight` on its own is never admitted: the write fails atomically and changes nothing. `Set` and `SetIfAbsent` return `ok == false`, `Compute` leaves the entry as it was, and a loaded value that is too heavy is not cached. An entry already in the cache is left untouched and no deletion handler runs. This applies only to a weight-bounded cache; with `MaximumSize` every entry weighs one.
+
 ## Time-based
 
 ```go

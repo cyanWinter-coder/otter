@@ -109,13 +109,16 @@ func TestCache_Eviction(t *testing.T) {
 
 		spec := cacheSpec{maximum: []maximumKind{weightBounded}, weigher: overweight, executor: allExecutors}
 		forEachSpec(t, spec, func(t *testing.T, cc *cacheContext) {
+			// A value heavier than the maximum is refused atomically: the absent key stays absent,
+			// no entry is accounted and no deletion is reported.
 			v, ok := cc.cache.Set(1, heavyValue)
-			require.True(t, ok)
-			require.Equal(t, heavyValue, v)
+			require.False(t, ok)
+			require.Zero(t, v)
 			cc.cache.CleanUp()
 			cc.run()
+			require.Zero(t, cc.cache.EstimatedSize())
 			require.Zero(t, cc.cache.WeightedSize())
-			cc.requireDeletions(t, DeletionEvent[int, int]{Key: 1, Value: heavyValue, Cause: CauseOverflow})
+			cc.requireDeletions(t)
 		})
 	})
 	t.Run("overflow_add_many", func(t *testing.T) {
@@ -123,45 +126,46 @@ func TestCache_Eviction(t *testing.T) {
 
 		spec := cacheSpec{maximum: []maximumKind{weightBounded}, weigher: overweight, executor: allExecutors}
 		forEachSpec(t, spec, func(t *testing.T, cc *cacheContext) {
-			events := make([]DeletionEvent[int, int], 0, 10)
 			for i := 0; i < 10; i++ {
 				v, ok := cc.cache.Set(i, heavyValue+i)
-				require.True(t, ok)
-				require.Equal(t, heavyValue+i, v)
-				events = append(events, DeletionEvent[int, int]{Key: i, Value: heavyValue + i, Cause: CauseOverflow})
+				require.False(t, ok)
+				require.Zero(t, v)
 			}
 			cc.cache.CleanUp()
 			cc.run()
 			require.Zero(t, cc.cache.WeightedSize())
-			cc.requireDeletionsByKey(t, events...)
+			require.Zero(t, cc.cache.EstimatedSize())
+			cc.requireDeletions(t)
 		})
 	})
-	// An update that makes an entry too heavy evicts it, whether the weight changes in place or
-	// with a new node.
+	// An update that makes an entry too heavy is refused and leaves the previous entry untouched,
+	// whether the weight would have changed in place or with a new node.
 	t.Run("overflow_update_many", func(t *testing.T) {
 		t.Parallel()
 
 		spec := cacheSpec{maximum: []maximumKind{weightBounded}, weigher: overweight, executor: allExecutors}
 		forEachSpec(t, spec, func(t *testing.T, cc *cacheContext) {
-			events := make([]DeletionEvent[int, int], 0, 20)
 			for i := 0; i < 10; i++ {
 				v, ok := cc.cache.Set(i, i)
 				require.True(t, ok)
 				require.Equal(t, i, v)
 			}
+			cc.run()
 			for i := 0; i < 10; i++ {
+				// The refused update reports the existing value and ok=false, and changes nothing.
 				v, ok := cc.cache.Set(i, heavyValue+i)
 				require.False(t, ok)
 				require.Equal(t, i, v)
-				events = append(events,
-					DeletionEvent[int, int]{Key: i, Value: i, Cause: CauseReplacement},
-					DeletionEvent[int, int]{Key: i, Value: heavyValue + i, Cause: CauseOverflow},
-				)
+				got, present := cc.cache.GetIfPresent(i)
+				require.True(t, present)
+				require.Equal(t, i, got)
 			}
 			cc.cache.CleanUp()
 			cc.run()
-			require.Zero(t, cc.cache.WeightedSize())
-			cc.requireDeletionsByKey(t, events...)
+			// The ten original entries stay, and the refused updates produced no events.
+			require.Equal(t, 10, cc.cache.EstimatedSize())
+			cc.requireDeletions(t)
+			cc.cache.validate(t)
 		})
 	})
 	t.Run("evict_alreadyRemoved", func(t *testing.T) {

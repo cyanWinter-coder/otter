@@ -118,7 +118,33 @@ Audits read this file **after** recording their findings (Phase 1.5 of the audit
   replacement, 15 times slower with 12 writers, and a read could still move the deadline into
   the margin after the check. A version in every node or the lock on reads would close it.
 - **An eviction racing with an in-place update evicts the key with the new value.** The victim
-  is a key, not a version, as in Caffeine.
+  is a key, not a version, as in Caffeine. The replacement event of the old value is nevertheless
+  reported before the eviction of the new one: in-place replacement events are held until the
+  node's reconciliation is replayed (see "An in-place replacement event is reported by
+  maintenance").
+- **An in-place replacement event is reported by maintenance, not by the writer.** This only
+  applies when an `OnDeletion` listener is configured: without one nothing is queued and a
+  same-weight in-place write keeps its original read-buffer-only fast path and hands no task to
+  the write buffer, so update-heavy traffic cannot fill it. With a listener, a writer replacing a
+  node reports the old value's `OnDeletion` at once, but an in-place update keeps the node, which
+  the same maintenance pass may then evict or expire. Reporting its replacement event from the
+  writer could let that eviction event overtake it when maintenance runs on another goroutine,
+  and an oversized in-place update would have reported a value that never left. The event is
+  instead held per node (`pendingReplacement`) and emitted from the maintenance that replays the
+  node's reconcile task, in the same pass that decides its fate. If the node leaves the table
+  first, the removal path flushes the queued events in mutation order, ahead of the event that
+  removes it; if a later write replaces the node, that write's own path drains them. A value that
+  is still the current one when the node leaves is therefore the last value reported for the key,
+  and every value is reported at most once.
+- **A write whose value weighs more than the maximum is refused atomically.** It is rejected
+  under the bucket lock, after the weigher but before any calculator, listener or call
+  cancellation and before the entry is touched, so an existing entry keeps its value, weight and
+  deadlines and nothing is reported. The check is only for a weight-bounded cache: in a
+  size-bounded cache every entry weighs one, and `SetMaximum(0)` relies on the next write being
+  admitted and evicted. The maximum is read from an atomic mirror (`maximumWeight`) without the
+  eviction lock; a `SetMaximum` that lowers it can only make a write fail that the new bound
+  would have evicted anyway. A refused load is marked `refused`, so a `Get` that joined it loads
+  again rather than taking a value the cache never stored.
 - **`OnAtomicDeletion` runs under the bucket lock before the new value is published**, for
   updates in place as for replacements, and before the old node is retired (`retire`). A
   listener that calls `runtime.Goexit` leaves the node alive, in the table and scheduled; the
@@ -323,6 +349,17 @@ Audits read this file **after** recording their findings (Phase 1.5 of the audit
   the executor: they are neither stopped nor waited for, and operations after the stop still
   submit them. With the default executor each ends with its task. A caller that must not close a
   resource under a running loader or listener waits for them itself, e.g. with its own executor.
+- **`Close` stops writes, not reads, and drains the work already enqueued.** The closed flag is
+  an atomic load every writer makes before its bucket lock, so a write that passes it can still be
+  in flight while `Close` runs; `Close` does not wait for it, and such a write lands, while every
+  write that sees the flag changes nothing (`Set`/`SetIfAbsent` report no write, a loader-based
+  `Get`/`BulkGet` and a refresh return `ErrClosed`). Reads stay lock-free and keep returning the
+  entries that remain, so the flag is not taken on the read path. `Close` then runs one
+  maintenance pass under the eviction lock: every add, update, reconcile or removal already in the
+  write buffer is replayed, so an enqueued deletion reaches its terminal state and its listener
+  instead of staying buffered forever. It does not empty the cache (use `InvalidateAll` first for
+  that) and does not wait for executor tasks already running, which belong to the executor as for
+  `StopAllGoroutines`.
 - **A cache with expiration created in a testing/synctest bubble must be stopped before the
   bubble's function returns**, or `synctest.Test` panics ("main bubble goroutine has exited but
   blocked goroutines remain"), even when the cache was collected. The periodic clean-up blocks

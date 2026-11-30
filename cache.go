@@ -546,6 +546,24 @@ func (c *Cache[K, V]) StopAllGoroutines() bool {
 	return c.cache.StopAllGoroutines()
 }
 
+// Close closes the cache. After it returns, write operations (Set, SetIfAbsent, the Compute
+// family, Invalidate, InvalidateAll, SetExpiresAfter, SetRefreshableAfter, SetMaximum, Get and
+// BulkGet with a loader, Refresh and BulkRefresh) no longer change the cache: the value-returning
+// ones report no write, and the loader-based ones return [ErrClosed]. Reads keep working on the
+// entries that remain.
+//
+// Close drains the maintenance work that was already queued before it returns, so an enqueued
+// deletion or eviction still reaches its terminal state and its OnDeletion listener. It is safe
+// to call concurrently with other operations and to call more than once; the first call returns
+// nil and every later one returns [ErrClosed].
+//
+// Close does not remove the remaining entries: use [Cache.InvalidateAll] first if that is needed.
+// It also does not wait for Executor tasks that were already running, including OnDeletion
+// submissions, which belong to the executor.
+func (c *Cache[K, V]) Close() error {
+	return c.cache.Close()
+}
+
 func (c *Cache[K, V]) has(key K) bool {
 	return c.cache.has(key)
 }

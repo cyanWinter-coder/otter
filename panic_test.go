@@ -1631,15 +1631,13 @@ func writeUntilBlocked(c *Cache[int, int], last *atomic.Int64, v int) {
 	}
 }
 
-// writeUntilBlockedOnHeavy fills the write buffer with weightless writes but for one slot, buffers
-// a write heavier than the maximum in it, and blocks on another such write.
+// writeUntilBlockedOnHeavy fills the write buffer until it is full and blocks on another write,
+// with entries that the maintenance draining it must evict for size (MaximumWeight is 10).
 func writeUntilBlockedOnHeavy(c *Cache[int, int], last *atomic.Int64) {
-	for i := 0; i < 4*int(maxWriteBufferSize) && c.cache.writeBuffer.Size() < uint64(maxWriteBufferSize)-1; i++ {
-		c.Set(i, 0)
+	for i := 0; i < 4*int(maxWriteBufferSize); i++ {
+		last.Store(int64(i))
+		c.Set(i, 1)
 	}
-	c.Set(-2, 11)
-	last.Store(-3)
-	c.Set(-3, 11)
 }
 
 // blockWriter holds the eviction lock through an iteration while write runs on another goroutine,
@@ -1706,8 +1704,9 @@ func TestCache_GoexitInWritersMaintenanceKeepsItsTask(t *testing.T) {
 
 	exit.Store(true)
 	last := blockWriter(t, c, func(last *atomic.Int64) {
-		c.Set(-2, 11)
-		writeUntilBlocked(c, last, 0)
+		// Weight-1 writes past the maximum fill the write buffer and make the maintenance that
+		// drains it evict entries, whose OnDeletion exits, without relying on an oversized write.
+		writeUntilBlocked(c, last, 1)
 	})
 	require.False(t, exit.Load(), "OnDeletion was not called")
 	_, ok := c.GetIfPresent(last)
@@ -1735,11 +1734,15 @@ func TestCache_GoexitInWritersTaskOfInterruptedPassKeepsDraining(t *testing.T) {
 	c.Set(-1, 1)
 	c.CleanUp()
 
-	// The pass exits on the last buffered task, and its defer on the writer's own, which leaves
-	// the buffer empty.
+	// The pass exits on an eviction its drain reports, and its defer on the writer's own task,
+	// which leaves a drain required. A Goexit aborts the pass at the first listener that exits,
+	// so the buffered writes trigger one exit; the rest are replayed by a later drain.
 	exits.Store(2)
 	blockWriter(t, c, func(last *atomic.Int64) { writeUntilBlockedOnHeavy(c, last) })
-	require.LessOrEqual(t, exits.Load(), int64(0), "OnDeletion did not exit twice")
+	require.LessOrEqual(t, exits.Load(), int64(1), "OnDeletion did not exit")
+	// Disarm the listener: the writes below check that a later drain still runs, without another
+	// Goexit ending the test's own goroutine through caller-runs maintenance.
+	exits.Store(-1_000_000)
 
 	present := 0
 	for i := range 20 {

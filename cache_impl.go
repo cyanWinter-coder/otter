@@ -77,25 +77,38 @@ func zeroValue[V any]() V {
 // cache is a structure performs a best-effort bounding of a hash table using eviction algorithm
 // to determine which entries to evict when the capacity is exceeded.
 type cache[K comparable, V any] struct {
-	drainStatus        atomic.Uint32
-	_                  [xruntime.CacheLineSize - 4]byte
-	nodeManager        *node.Manager[K, V]
-	hashmap            *hashmap.Map[K, node.Node]
-	evictionPolicy     *policy[K]
-	timerWheel         *expiration.Wheel
-	stats              stats.Recorder
-	statsSnapshoter    stats.Snapshoter
-	logger             Logger
-	clock              timeSource
-	statsClock         *realSource
-	readBuffer         *lossy.Striped
-	writeBuffer        *queue.MPSC[task]
-	executor           func(fn func())
-	singleflight       *group[K, V]
-	evictionMutex      sync.Mutex
-	stopOnce           sync.Once
-	stop               chan struct{}
-	done               chan struct{}
+	drainStatus    atomic.Uint32
+	_              [xruntime.CacheLineSize - 4]byte
+	nodeManager    *node.Manager[K, V]
+	hashmap        *hashmap.Map[K, node.Node]
+	evictionPolicy *policy[K]
+	timerWheel     *expiration.Wheel
+	// maximumWeight mirrors the eviction policy's maximum, so a writer can reject an oversized
+	// write under its bucket lock without taking evictionMutex. It is zero when the cache has no
+	// size bound; SetMaximum stores every new value before the old one stops being used.
+	maximumWeight   atomic.Uint64
+	stats           stats.Recorder
+	statsSnapshoter stats.Snapshoter
+	logger          Logger
+	clock           timeSource
+	statsClock      *realSource
+	readBuffer      *lossy.Striped
+	writeBuffer     *queue.MPSC[task]
+	executor        func(fn func())
+	singleflight    *group[K, V]
+	evictionMutex   sync.Mutex
+	stopOnce        sync.Once
+	stop            chan struct{}
+	done            chan struct{}
+	// closed is set by Close, after which no write is accepted. Reads stay lock-free and never
+	// touch it; every writer loads it once, before it takes a bucket lock.
+	closed atomic.Bool
+	// pendingReplacement holds the OnDeletion events of the values in-place updates replaced,
+	// until the node's reconciliation is replayed or the node leaves the cache. A sync.Map of
+	// per-node queues keeps the design free of an extra lock in the cache's lock order:
+	// maintenance can run on the writer's own goroutine, so a plain mutex taken here could be
+	// taken again there.
+	pendingReplacement sync.Map // map[unsafe.Pointer]*pendingReplacements[K, V]
 	weigher            func(key K, value V) uint32
 	onDeletion         func(e DeletionEvent[K, V])
 	onAtomicDeletion   func(e DeletionEvent[K, V])
@@ -220,6 +233,7 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 	}
 
 	if c.withEviction {
+		c.maximumWeight.Store(maximum)
 		c.SetMaximum(maximum)
 	}
 
@@ -458,6 +472,9 @@ func (c *cache[K, V]) SetExpiresAfter(key K, expiresAfter time.Duration) {
 
 // setExpiresAt is SetExpiresAfter with the deadline that deadline returns for the current time.
 func (c *cache[K, V]) setExpiresAt(key K, deadline func(nowNano int64) int64) {
+	if c.closed.Load() {
+		return
+	}
 	var (
 		n       node.Node
 		nowNano int64
@@ -515,6 +532,9 @@ func (c *cache[K, V]) SetRefreshableAfter(key K, refreshableAfter time.Duration)
 
 // setRefreshableAt is SetRefreshableAfter with the time that deadline returns for the current time.
 func (c *cache[K, V]) setRefreshableAt(key K, deadline func(nowNano int64) int64) {
+	if c.closed.Load() {
+		return
+	}
 	// Under the key's bucket lock, as for setExpiresAt.
 	c.hashmap.Compute(key, func(n node.Node) node.Node {
 		if n == nil {
@@ -538,6 +558,16 @@ func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool) {
 		return opWrite, value
 	})
 	c.publish(m)
+	if m.closed {
+		// A closed cache keeps its entries and stores nothing new: report no value and no write.
+		return zeroValue[V](), false
+	}
+	if m.tooLarge {
+		// The value weighs more than the cache can hold, so the write failed and changed nothing.
+		// A key that had an entry reports it as the existing value; an absent key reports the zero
+		// value, and ok is false in both cases.
+		return m.value, false
+	}
 	// An expired entry that is still in the table is absent, as for reads.
 	if !m.live {
 		return value, true
@@ -713,6 +743,21 @@ func (c *cache[K, V]) doCompute(
 		panic(fmt.Sprintf("otter: invalid ComputeOp: %d", op))
 	}
 	c.publish(m)
+	if m.closed {
+		// Compute cannot change a closed cache; report whatever the entry holds.
+		if m.live {
+			return m.value, true
+		}
+		return zeroValue[V](), false
+	}
+	// An oversized write was refused and changed nothing: report the entry as it was before the
+	// call, without treating the computed value as stored.
+	if m.tooLarge {
+		if m.live {
+			return m.value, true
+		}
+		return zeroValue[V](), false
+	}
 	// recorded after the mutation is published, so that a recorder that calls runtime.Goexit
 	// cannot keep the change out of the policies
 	if recordStats {
@@ -893,6 +938,13 @@ func (c *cache[K, V]) refreshTask(ctx context.Context, cl *call[K, V], loader Lo
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, error) {
 	c.singleflight.init()
+	if c.closed.Load() {
+		// A closed cache only reads: a miss must not start a load that would write to it.
+		if value, ok := c.GetIfPresent(key); ok {
+			return value, nil
+		}
+		return zeroValue[V](), ErrClosed
+	}
 
 	nowNano := c.clock.NowNano()
 	// The value is read before the refresh starts: the node may be updated in place by then
@@ -1038,6 +1090,12 @@ func (c *cache[K, V]) commitCall(cl *call[K, V]) mutation[K, V] {
 		}
 		return opWrite, cl.value
 	})
+	if m.tooLarge {
+		// The loaded value weighs more than the cache can hold and was not written. The call is
+		// refused like one whose base changed, so a Get that joined it loads the key again instead
+		// of taking a value the cache never stored; a refresh of a live value keeps that value.
+		cl.refused = true
+	}
 	if m.op == opWrite {
 		// The node is created after the decision. The expiration time is the one the write gave
 		// the value: a write that follows can update the node in place before this line. Both
@@ -1285,6 +1343,17 @@ func joinedResult[K comparable, V any](cl *call[K, V]) RefreshResult[K, V] {
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoader[K, V]) (map[K]V, error) {
 	c.singleflight.init()
+	if c.closed.Load() {
+		// A closed cache only reads: return the keys still present and report the cache as closed
+		// instead of starting loads for the rest.
+		result := make(map[K]V, len(keys))
+		for _, key := range keys {
+			if value, ok := c.GetIfPresent(key); ok {
+				result[key] = value
+			}
+		}
+		return result, ErrClosed
+	}
 
 	nowNano := c.clock.NowNano()
 	result := make(map[K]V, len(keys))
@@ -1516,6 +1585,12 @@ func (c *cache[K, V]) Refresh(ctx context.Context, key K, loader Loader[K, V]) <
 	}
 
 	c.singleflight.init()
+	if c.closed.Load() {
+		// A closed cache starts no refresh: deliver the refusal on a closed channel at once.
+		ch := make(chan RefreshResult[K, V], 1)
+		ch <- RefreshResult[K, V]{Key: key, Err: ErrClosed}
+		return ch
+	}
 
 	return c.refreshKey(ctx, key, loader, true)
 }
@@ -1545,6 +1620,20 @@ func (c *cache[K, V]) BulkRefresh(ctx context.Context, keys []K, bulkLoader Bulk
 	}
 
 	c.singleflight.init()
+	if c.closed.Load() {
+		uniq := make(map[K]struct{}, len(keys))
+		ch := make(chan []RefreshResult[K, V], 1)
+		results := make([]RefreshResult[K, V], 0, len(keys))
+		for _, k := range keys {
+			if _, ok := uniq[k]; ok {
+				continue
+			}
+			uniq[k] = struct{}{}
+			results = append(results, RefreshResult[K, V]{Key: k, Err: ErrClosed})
+		}
+		ch <- results
+		return ch
+	}
 
 	uniq := make(map[K]struct{}, len(keys))
 	toRefresh := make([]K, 0, len(keys))
@@ -1668,6 +1757,12 @@ func (c *cache[K, V]) afterDelete(deleted node.Node, cause DeletionCause, alread
 	// Reported by the removal, before its task, as afterWrite reports a write.
 	if c.withMaintenance {
 		defer c.afterDeletePolicies(deleted, alreadyLocked)
+	}
+	// Values the node replaced in place, whose reconciliation never ran, leave with it: report them
+	// before the event that removes the node. The bucket lock was already released when the node
+	// was retired, so these OnDeletion calls run outside it like the one below.
+	if c.onDeletion != nil {
+		c.flushPendingReplacement(deleted, onExecutor)
 	}
 	c.notifyDeletionFrom(onExecutor, c.nodeManager.Key(deleted), c.nodeManager.Value(deleted), cause)
 }
@@ -1875,6 +1970,10 @@ func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemova
 		c.timerWheel.Unschedule(n)
 	}
 	if deleted != nil {
+		// Values the node replaced in place leave with it, before its own removal event.
+		if c.onDeletion != nil {
+			c.flushPendingReplacement(n, false)
+		}
 		c.notifyDeletionFrom(false, c.nodeManager.Key(n), c.nodeManager.Value(n), cause)
 	}
 	finished = true
@@ -1969,6 +2068,9 @@ func (c *cache[K, V]) Values() iter.Seq[V] {
 // InvalidateAll discards all entries in the cache. The behavior of this operation is undefined for an entry
 // that is being loaded (or reloaded) and is otherwise not present.
 func (c *cache[K, V]) InvalidateAll() {
+	if c.closed.Load() {
+		return
+	}
 	nodes := c.invalidateAllLocked()
 	// Writers that ran while the lock was held could not take it, and left a drain required.
 	c.rescheduleCleanUpIfIncomplete()
@@ -2270,11 +2372,26 @@ func (c *cache[K, V]) runTask(t *task) {
 	case reconcileReason:
 		// A weight or an expiration time changed in place. Both are brought in line with the
 		// node's current state, so replaying the task late, twice or out of order is harmless.
+		//
+		// The policy work runs before the listener: OnDeletion or the executor may call
+		// runtime.Goexit, which aborts this task. reweigh and Schedule are idempotent, so a
+		// later pass replaying the task again converges, and the node's weight is accounted even
+		// when the notification never returns.
 		if c.withEviction {
 			c.evictionPolicy.reweigh(n)
 		}
 		if c.withExpiration {
 			c.timerWheel.Schedule(n)
+		}
+		// The in-place replacement events are reported after the policy work, still in the same
+		// maintenance pass that may have just evicted the node for an oversized weight. Draining the
+		// queue removes it, so a retire that runs before or after this either flushed it itself or
+		// finds it empty: the two never both report it, and every queued value is reported once.
+		// A cache without an OnDeletion listener never queues these events.
+		if c.onDeletion != nil {
+			for _, e := range c.drainPendingReplacements(n) {
+				c.notifyDeletionFrom(false, e.key, e.value, e.cause)
+			}
 		}
 	case deleteReason:
 		if c.withExpiration {
@@ -2333,9 +2450,13 @@ func newTask(n, old node.Node, writeReason reason) *task {
 // exceeds the new maximum size this operation eagerly evict entries until the cache shrinks to
 // the appropriate size.
 func (c *cache[K, V]) SetMaximum(maximum uint64) {
-	if !c.withEviction {
+	if !c.withEviction || c.closed.Load() {
 		return
 	}
+	// Published before taking the lock: a writer that reads the new maximum before this pass
+	// evicts to it can only reject a write the old maximum would have evicted as well, never
+	// accept one that does not fit.
+	c.maximumWeight.Store(maximum)
 	c.evictionMutex.Lock()
 	c.evictionPolicy.setMaximumSize(maximum)
 	c.maintenanceAndUnlock(nil)
@@ -2372,6 +2493,28 @@ func (c *cache[K, V]) StopAllGoroutines() bool {
 	})
 	<-c.done
 	return stopped
+}
+
+// Close marks the cache as closed, stops accepting writes and brings the work that writers had
+// already handed to maintenance to a terminal state: the write buffer is drained, so every
+// enqueued add, update, reconciliation and removal is applied or evicted before it returns.
+// Reads keep working on the entries that remain. It is safe to call concurrently with writes and
+// more than once; only the first call returns nil.
+func (c *cache[K, V]) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return ErrClosed
+	}
+	// A cache with maintenance drains the work already enqueued, under the eviction lock, so the
+	// deletions reach a definite end instead of staying buffered forever. A cache without it has
+	// no write buffer: its writes are already final.
+	if c.withMaintenance {
+		c.performCleanUp(nil)
+	}
+	// Stop the periodic clean-up of a cache with expiration, if it has not stopped already.
+	if c.stop != nil {
+		c.StopAllGoroutines()
+	}
+	return nil
 }
 
 // EstimatedSize returns the approximate number of entries in this cache. The value returned is an estimate; the

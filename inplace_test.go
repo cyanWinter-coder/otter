@@ -491,11 +491,16 @@ func TestCache_InPlaceWeightChange(t *testing.T) {
 	require.LessOrEqual(t, c.WeightedSize(), uint64(100))
 	validateCache(t, c)
 
-	c.Set(2, 1000) // heavier than the maximum: the entry itself is evicted
-	c.CleanUp()
-	_, ok := c.GetIfPresent(2)
+	// A value heavier than the maximum is refused atomically: an absent key stays absent, with no
+	// entry, event or accounted weight, instead of being admitted and evicted at once.
+	before := c.WeightedSize()
+	v, ok := c.Set(2, 1000)
 	require.False(t, ok)
-	require.LessOrEqual(t, c.WeightedSize(), uint64(100))
+	require.Zero(t, v)
+	c.CleanUp()
+	_, ok = c.GetIfPresent(2)
+	require.False(t, ok)
+	require.Equal(t, before, c.WeightedSize())
 	validateCache(t, c)
 }
 

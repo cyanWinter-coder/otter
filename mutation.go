@@ -15,6 +15,8 @@
 package otter
 
 import (
+	"sync"
+
 	"github.com/maypok86/otter/v2/internal/generated/node"
 )
 
@@ -27,6 +29,22 @@ import (
 //
 // Removing a given node (eviction, expiration, InvalidateAll) is not a key mutation: it does
 // not decide from the key's value, and its work after the lock belongs to maintenance.
+
+// replacementEvent is the pending OnDeletion event of a value replaced in place, held until the
+// node's reconciliation is replayed or the node leaves the cache.
+type replacementEvent[K comparable, V any] struct {
+	key   K
+	value V
+	cause DeletionCause
+}
+
+// pendingReplacements queues the values that in-place updates of one node replaced before the
+// node's reconciliation ran. Updates of one key are serialized by its bucket lock, so Store is
+// the only writer of events; a maintenance pass that drains them takes the entry's lock.
+type pendingReplacements[K comparable, V any] struct {
+	mu     sync.Mutex
+	events []replacementEvent[K, V]
+}
 
 // origin is where a key mutation comes from. It decides which pending loads of the key the
 // mutation cancels, whether a write is a reload for the refresh calculator, and how the
@@ -93,6 +111,9 @@ type mutation[K comparable, V any] struct {
 	// next is the key's node afterwards, or nil if it is absent. After an update in place it is
 	// previous.node.
 	next node.Node
+	// closed reports that the cache was already closed when this mutation ran, so it changed
+	// nothing and the caller must not publish it.
+	closed bool
 	// writeResult is what the write or removal decided about the previous value and, for a
 	// write, the new one.
 	writeResult
@@ -120,6 +141,11 @@ func (c *cache[K, V]) mutate(
 	from origin,
 	decide func(prev previous[K, V]) (mutationOp, V),
 ) mutation[K, V] {
+	// A closed cache accepts no new mutation. The check is before the bucket lock: a Close that
+	// wins the race closes the cache while this waits, and the lock is then taken for nothing.
+	if c.closed.Load() {
+		return mutation[K, V]{from: from, closed: true}
+	}
 	m := mutation[K, V]{from: from}
 	m.next = c.hashmap.Compute(key, func(current node.Node) node.Node {
 		nowNano := c.clock.NowNano()
@@ -140,6 +166,12 @@ func (c *cache[K, V]) mutate(
 		case opWrite:
 			var n node.Node
 			n, m.writeResult = c.atomicSet(key, value, m.previous, from)
+			if m.tooLarge {
+				// The write was refused: keep the current entry and publish nothing. The result is
+				// still returned so the caller's API can report the refusal.
+				m.op = opKeep
+				return current
+			}
 			return n
 		case opInvalidate:
 			if from == fromCaller {
@@ -162,6 +194,11 @@ func (c *cache[K, V]) mutate(
 // of the previous value in the stats if it is an eviction (countEviction), and reports the
 // previous value to the OnDeletion listener with the cause decided under the lock.
 func (c *cache[K, V]) publish(m mutation[K, V]) {
+	if m.closed {
+		// A mutation refused because the cache was closed never changed the table and publishes
+		// nothing, including no OnDeletion event.
+		return
+	}
 	onExecutor := m.from == fromRefresh
 	switch m.op {
 	case opWrite:
@@ -179,18 +216,75 @@ func (c *cache[K, V]) publish(m mutation[K, V]) {
 // afterWrite publishes a write. It takes the previous value from the mutation, because after an
 // in-place update the previous node is the written one.
 func (c *cache[K, V]) afterWrite(m mutation[K, V], onExecutor bool) {
-	// The previous value is reported when the write is applied, not when maintenance replays its
+	// A node replacement is reported when the write is applied, not when maintenance replays its
 	// task, and before the write reaches the policies: a task handed to the write buffer may be
 	// replayed at once on this goroutine (by an executor that runs tasks on the caller, or when the
 	// buffer is full), and that maintenance may evict or expire the new value, whose event must not
 	// come first. The write reaches the policies even if the recorder, the listener or the
 	// executor calls runtime.Goexit: the table has changed already.
+	//
+	// An in-place update keeps the node, so the same maintenance that evicts or expires it can
+	// decide its fate. Its replacement event is therefore held until the node's reconciliation is
+	// replayed, or the node leaves the cache, so the two cannot be reordered: a value that is still
+	// the current one when the node leaves is the last value reported for the key.
 	if c.withMaintenance {
 		defer c.afterWritePolicies(m)
 	}
 	c.countEviction(m.cause, m.weight)
-	if m.node != nil {
+	if m.node != nil && m.inPlace {
+		// The event is only worth tracking when an OnDeletion listener will consume it; without one
+		// the in-place write keeps its original read-buffer-only fast path and no write-buffer task.
+		if c.onDeletion != nil {
+			c.storePendingReplacement(m.node, replacementEvent[K, V]{
+				key:   c.nodeManager.Key(m.node),
+				value: m.value,
+				cause: m.cause,
+			})
+		}
+	} else if m.node != nil {
+		// A node swap retires m.node under the bucket lock. Values it replaced in place and whose
+		// reconciliation never ran are reported here, once the lock is released, before the event of
+		// the value that replaces them.
+		if c.onDeletion != nil {
+			c.flushPendingReplacement(m.node, onExecutor)
+		}
 		c.notifyDeletionFrom(onExecutor, c.nodeManager.Key(m.node), m.value, m.cause)
+	}
+}
+
+// storePendingReplacement records that n, updated in place, replaced the value e carries. Events
+// of one node queue in mutation order; updates of its key are serialized by the bucket lock.
+func (c *cache[K, V]) storePendingReplacement(n node.Node, e replacementEvent[K, V]) {
+	ptr := n.AsPointer()
+	actual, _ := c.pendingReplacement.LoadOrStore(ptr, &pendingReplacements[K, V]{})
+	q := actual.(*pendingReplacements[K, V])
+	q.mu.Lock()
+	q.events = append(q.events, e)
+	q.mu.Unlock()
+}
+
+// drainPendingReplacements returns and removes the queued replacement events of n, in order.
+func (c *cache[K, V]) drainPendingReplacements(n node.Node) []replacementEvent[K, V] {
+	v, ok := c.pendingReplacement.LoadAndDelete(n.AsPointer())
+	if !ok {
+		return nil
+	}
+	q := v.(*pendingReplacements[K, V])
+	q.mu.Lock()
+	events := q.events
+	q.events = nil
+	q.mu.Unlock()
+	return events
+}
+
+// flushPendingReplacement reports and clears the queued in-place replacement events of n when n
+// leaves the table before its reconciliation ran. They depart with the node, in their mutation
+// order, ahead of the event that removes it. A node replaced by another write reaches this
+// through retire with no queue: that write drained them into its own path. It runs without the
+// eviction lock on the writer's goroutine, and under it on maintenance's removal path.
+func (c *cache[K, V]) flushPendingReplacement(n node.Node, onExecutor bool) {
+	for _, e := range c.drainPendingReplacements(n) {
+		c.notifyDeletionFrom(onExecutor, e.key, e.value, e.cause)
 	}
 }
 
@@ -207,7 +301,12 @@ func (c *cache[K, V]) afterWritePolicies(m mutation[K, V]) {
 		// move later (see atomicSet), which needs no task: the timer wheel reschedules a node that
 		// it finds has not expired yet. The task is handed off first: afterRead may submit a
 		// drain, and an executor that calls runtime.Goexit would lose it.
-		if m.reconcile {
+		//
+		// A same-weight update with no OnDeletion listener needs no write-buffer task, keeping the
+		// original fast path that relies on the read buffer. With a listener, every replacement
+		// gets a task so maintenance can report the replaced value in the same pass that may evict
+		// or expire the node.
+		if m.reconcile || (m.node != nil && c.onDeletion != nil) {
 			c.afterWriteTask(newTask(n, nil, reconcileReason))
 		}
 		if !quiet {
@@ -264,6 +363,15 @@ func (c *cache[K, V]) atomicSet(
 	// The user's weigher and calculators run before anything is changed: if one of them panics,
 	// the write is not applied and the panic reaches the caller.
 	weight := c.weigher(key, value)
+	// A value that cannot fit on its own is refused before any calculator, listener or call
+	// cancellation runs and before the entry is touched, so the refusal is atomic: an existing
+	// entry keeps its value, weight and deadlines, and nothing is reported. This applies to a
+	// weight-bounded cache, whose weigher can return any weight; in a size-bounded cache every
+	// entry weighs 1 and SetMaximum(0) is used to evict on the next write. The maximum is read
+	// without the eviction lock (see maximumWeight).
+	if c.isWeighted && uint64(weight) > c.maximumWeight.Load() {
+		return old, writeResult{tooLarge: true}
+	}
 	kind := newWriteKind(live, from == fromRefresh)
 	base := &prev
 	if kind == createWrite {
@@ -344,6 +452,9 @@ type writeResult struct {
 	// reconcile reports a changed weight of an in-place update, which the policies cannot pick up
 	// from an access.
 	reconcile bool
+	// tooLarge reports that the new value weighs more than the cache can hold. The write is then
+	// refused atomically: the previous entry, if any, stays exactly as it was and no listener runs.
+	tooLarge bool
 	// expiresAt is the expiration time a write gave the new value. Once the lock is released,
 	// another write can update the node again, so it is not read back from the node.
 	expiresAt int64

@@ -238,11 +238,15 @@ func TestCache_SetWithWeight(t *testing.T) {
 
 	goodWeight1 := 1
 	goodWeight2 := 2
-	badWeight := 8
+	badWeight := 11 // the weigher returns the key, so this weighs more than the maximum of 10
 
 	c.Set(uint32(goodWeight1), 1)
 	c.Set(uint32(goodWeight2), 1)
-	c.Set(uint32(badWeight), 1)
+	// A value heavier than the maximum is refused atomically: it never enters the cache, and the
+	// entries already stored are left untouched.
+	v, ok := c.Set(uint32(badWeight), 1)
+	require.False(t, ok)
+	require.Zero(t, v)
 	c.CleanUp()
 	if !c.has(uint32(goodWeight1)) {
 		t.Fatalf("the key must exist: %d", goodWeight1)
