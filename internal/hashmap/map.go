@@ -117,6 +117,12 @@ type mapTable[K comparable] struct {
 	// occupies min(buckets_memory/1024, 64KB) of memory
 	size   []counterStripe
 	hasher xruntime.Hasher[K]
+	// generation is bumped on every resize, so each table the map publishes
+	// has a unique one. A Get that missed in a table whose generation is no
+	// longer current retries in the current one (see Get), so a read observes
+	// either the pre-migration or the post-migration position of a key and
+	// cannot miss it in both.
+	generation uint64
 }
 
 // bucketPadded is a CL-sized map bucket holding up to
@@ -161,7 +167,7 @@ func newMap[K comparable, N mapNode](nodeManager mapNodeManager[N], sizeHint int
 		keyOffset:   nodeManager.KeyOffset(),
 	}
 	m.resizeCond = *sync.NewCond(&m.resizeMu)
-	table := newMapTable(tableLenFor(sizeHint), xruntime.NewHasher[K]())
+	table := newMapTable(tableLenFor(sizeHint), xruntime.NewHasher[K](), 0)
 	m.minTableLen = len(table.buckets)
 	m.table.Store(table)
 	return m
@@ -174,7 +180,7 @@ func tableLenFor(sizeHint int) int {
 	return int(xmath.RoundUpPowerOf264(uint64((float64(sizeHint) / nodesPerMapBucket) / mapLoadFactor)))
 }
 
-func newMapTable[K comparable](minTableLen int, hasher xruntime.Hasher[K]) *mapTable[K] {
+func newMapTable[K comparable](minTableLen int, hasher xruntime.Hasher[K], generation uint64) *mapTable[K] {
 	buckets := make([]bucketPadded, minTableLen)
 	counterLen := minTableLen >> 10
 	if counterLen < minMapCounterLen {
@@ -184,9 +190,10 @@ func newMapTable[K comparable](minTableLen int, hasher xruntime.Hasher[K]) *mapT
 	}
 	counter := make([]counterStripe, counterLen)
 	t := &mapTable[K]{
-		buckets: buckets,
-		size:    counter,
-		hasher:  hasher,
+		buckets:    buckets,
+		size:       counter,
+		hasher:     hasher,
+		generation: generation,
 	}
 	return t
 }
@@ -202,29 +209,42 @@ func (m *Map[K, N]) keyOf(nptr unsafe.Pointer) K {
 
 // Get returns the node stored in the map for a key, or nil
 // if no value is present.
+//
+// A Get reads a single generation of the table. A resize keeps the old table
+// intact until every node is reachable in the new one, so a hit in any
+// generation is final. A miss is final only in the current generation: if a
+// resize published a new table while this one was read, the key may have been
+// written to the new table in the meantime, so the lookup is retried there.
 func (m *Map[K, N]) Get(key K) N {
 	table := m.table.Load()
-	hash := table.hasher.Hash(key)
-	h1 := h1(hash)
-	h2w := broadcast(h2(hash))
-	//nolint:gosec // there is no overflow
-	bidx := uint64(len(table.buckets)-1) & h1
-	b := &table.buckets[bidx]
 	for {
-		metaw := b.meta.Load()
-		markedw := markZeroBytes(metaw^h2w) & metaMask
-		for markedw != 0 {
-			idx := firstMarkedByteIndex(markedw)
-			nptr := atomic.LoadPointer(&b.nodes[idx])
-			if nptr != nil && m.keyOf(nptr) == key {
-				return m.nodeManager.FromPointer(nptr)
+		hash := table.hasher.Hash(key)
+		h1 := h1(hash)
+		h2w := broadcast(h2(hash))
+		//nolint:gosec // there is no overflow
+		bidx := uint64(len(table.buckets)-1) & h1
+		b := &table.buckets[bidx]
+		for {
+			metaw := b.meta.Load()
+			markedw := markZeroBytes(metaw^h2w) & metaMask
+			for markedw != 0 {
+				idx := firstMarkedByteIndex(markedw)
+				nptr := atomic.LoadPointer(&b.nodes[idx])
+				if nptr != nil && m.keyOf(nptr) == key {
+					return m.nodeManager.FromPointer(nptr)
+				}
+				markedw &= markedw - 1
 			}
-			markedw &= markedw - 1
+			b = b.next.Load()
+			if b == nil {
+				break
+			}
 		}
-		b = b.next.Load()
-		if b == nil {
+		newer := m.table.Load()
+		if newer.generation == table.generation {
 			return zeroValue[N]()
 		}
+		table = newer
 	}
 }
 
@@ -430,13 +450,13 @@ func (m *Map[K, N]) resize(knownTable *mapTable[K], hint mapResizeHint) {
 		// so that the copy can write to its buckets without locking them
 		// (see copyBuckets).
 		m.totalGrowths.Add(1)
-		newTable = newMapTable(tableLen<<1, table.hasher)
+		newTable = newMapTable(tableLen<<1, table.hasher, table.generation+1)
 	case mapShrinkHint:
 		shrinkThreshold := int64((tableLen * nodesPerMapBucket) / mapShrinkFraction)
 		if tableLen > m.minTableLen && table.sumSize() <= shrinkThreshold {
 			// Shrink the table with factor of 2, keeping the hasher as when growing.
 			m.totalShrinks.Add(1)
-			newTable = newMapTable(tableLen>>1, table.hasher)
+			newTable = newMapTable(tableLen>>1, table.hasher, table.generation+1)
 		} else {
 			// No need to shrink. Wake up all waiters and give up.
 			m.finishResize()
@@ -446,7 +466,11 @@ func (m *Map[K, N]) resize(knownTable *mapTable[K], hint mapResizeHint) {
 		panic(fmt.Sprintf("unexpected resize hint: %d", hint))
 	}
 	m.copyBuckets(table, newTable)
-	// Publish the new table and wake up all waiters.
+	// Publish the new table and wake up all waiters. The old table is replaced
+	// only now that the migration is complete: readers still holding it keep
+	// finding every node in its pre-migration position, and a reader that
+	// missed there retries in the new generation (see Get), so the old buckets
+	// must not be released before this store.
 	m.table.Store(newTable)
 	m.finishResize()
 }

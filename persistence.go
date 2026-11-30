@@ -45,6 +45,12 @@ func LoadCacheFromFile[K comparable, V any](c *Cache[K, V], filePath string) err
 // The data is decoded with [encoding/gob], so the keys and values have the limits of gob: unexported
 // struct fields are not restored. The saved expiration and refresh times are absolute, so both
 // caches' clocks must count from the same point, as the default clock does (Unix time).
+//
+// The snapshot stores no hash-table layout: the entries are re-inserted through the same path as
+// [Cache.Set], so the hash index is rebuilt with this cache's own hash seed and lookups after the
+// load behave as if the entries were set directly. A snapshot that lists a key twice fails the
+// load. A snapshot cut short, by a crash or an interrupted save, is loaded up to the last complete
+// entry: the entries written before the truncation are kept.
 func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 	dec := gob.NewDecoder(r)
 
@@ -59,16 +65,23 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 	// once, by the saved weights, as long as they fit in the same part of the cache.
 	maximum := c.GetMaximum()
 	savedSize, size := uint64(0), uint64(0)
+	seen := make(map[K]struct{})
 	var warm []warmKey[K]
 	for size < maximum {
 		var entry Entry[K, V]
 		if err := dec.Decode(&entry); err != nil {
-			if errors.Is(err, io.EOF) {
+			// A snapshot cut short ends the load as a clean end of the data
+			// does: the entries written completely before it are kept.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			}
 
 			return fmt.Errorf("otter: decode entry: %w", err)
 		}
+		if _, ok := seen[entry.Key]; ok {
+			return fmt.Errorf("otter: duplicate key %v in the snapshot", entry.Key)
+		}
+		seen[entry.Key] = struct{}{}
 
 		nowNano := c.cache.clock.NowNano()
 		if c.cache.withExpiration && entry.ExpiresAtNano <= nowNano {

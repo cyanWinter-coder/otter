@@ -16,6 +16,7 @@ package otter
 
 import (
 	"bytes"
+	"encoding/gob"
 	"errors"
 	"io"
 	"os"
@@ -355,25 +356,96 @@ func TestLoadCacheFrom_WarmUpReachesTheSketch(t *testing.T) {
 	require.Greater(t, hottest, coldest)
 }
 
-// A snapshot that cannot be decoded fails the load, whether it ends before the maximum or in the
-// middle of an entry.
+// A snapshot that cannot be decoded fails the load. One that is cut short is loaded up to the
+// last complete entry: the entries written before the truncation are kept.
 func TestLoadCacheFrom_BrokenSnapshot(t *testing.T) {
 	t.Parallel()
 
 	saved := Must(&Options[int, int]{MaximumSize: 10})
-	saved.Set(1, 1)
+	for i := 1; i <= 3; i++ {
+		saved.Set(i, i)
+	}
 	var buf bytes.Buffer
 	require.NoError(t, SaveCacheTo(saved, &buf))
 	data := buf.Bytes()
 
-	c := Must(&Options[int, int]{MaximumSize: 10})
-	err := LoadCacheFrom(c, bytes.NewReader(nil))
-	require.ErrorIs(t, err, io.EOF)
-	require.ErrorContains(t, err, "otter: decode maximum")
+	t.Run("no maximum", func(t *testing.T) {
+		t.Parallel()
 
-	err = LoadCacheFrom(c, bytes.NewReader(data[:len(data)-1]))
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.ErrorContains(t, err, "otter: decode entry")
+		c := Must(&Options[int, int]{MaximumSize: 10})
+		err := LoadCacheFrom(c, bytes.NewReader(nil))
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorContains(t, err, "otter: decode maximum")
+	})
+
+	t.Run("truncated keeps the complete entries", func(t *testing.T) {
+		t.Parallel()
+
+		c := Must(&Options[int, int]{MaximumSize: 10})
+		require.NoError(t, LoadCacheFrom(c, bytes.NewReader(data[:len(data)-1])))
+		require.Equal(t, 2, c.EstimatedSize())
+		for k, v := range c.All() {
+			require.Equal(t, k, v)
+		}
+	})
+
+	t.Run("corrupt entry", func(t *testing.T) {
+		t.Parallel()
+
+		var corrupt bytes.Buffer
+		enc := gob.NewEncoder(&corrupt)
+		require.NoError(t, enc.Encode(uint64(10)))
+		require.NoError(t, enc.Encode("not an entry"))
+		c := Must(&Options[int, int]{MaximumSize: 10})
+		err := LoadCacheFrom(c, &corrupt)
+		require.ErrorContains(t, err, "otter: decode entry")
+	})
+}
+
+// A snapshot that lists a key twice fails the load: a save never repeats a key, so a duplicate
+// means the data is corrupt.
+func TestLoadCacheFrom_DuplicateKey(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	require.NoError(t, enc.Encode(uint64(10)))
+	entry := Entry[int, int]{
+		Key:               1,
+		Value:             1,
+		Weight:            1,
+		ExpiresAtNano:     unreachableExpiresAt,
+		RefreshableAtNano: unreachableRefreshableAt,
+	}
+	require.NoError(t, enc.Encode(entry))
+	require.NoError(t, enc.Encode(entry))
+
+	c := Must(&Options[int, int]{MaximumSize: 10})
+	err := LoadCacheFrom(c, &buf)
+	require.ErrorContains(t, err, "otter: duplicate key")
+}
+
+// A snapshot stores no hash-table layout: the index is rebuilt with the loading cache's own
+// hash seed, so every restored key is a hit however the two caches' seeds differ.
+func TestLoadCacheFrom_RebuildsTheHashIndex(t *testing.T) {
+	t.Parallel()
+
+	const entries = 500
+	saved := Must(&Options[int, int]{MaximumSize: entries})
+	for i := range entries {
+		saved.Set(i, i)
+	}
+	var buf bytes.Buffer
+	require.NoError(t, SaveCacheTo(saved, &buf))
+
+	loaded := Must(&Options[int, int]{MaximumSize: entries})
+	require.NoError(t, LoadCacheFrom(loaded, &buf))
+	require.Equal(t, entries, loaded.EstimatedSize())
+	for i := range entries {
+		v, ok := loaded.GetIfPresent(i)
+		require.True(t, ok, "key %d", i)
+		require.Equal(t, i, v)
+	}
 }
 
 type failingWriter struct {

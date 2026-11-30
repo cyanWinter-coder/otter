@@ -782,6 +782,104 @@ func TestMap_LateGrowDoesNotGrowAgain(t *testing.T) {
 	}
 }
 
+func TestMap_ResizeBumpsGeneration(t *testing.T) {
+	t.Parallel()
+
+	// Every resize publishes a table with a new generation, and the size
+	// accounting follows the table that is current.
+	nm := testNodeManager[int, int]()
+	m := newTestMap(nm)
+	generation := func() uint64 { return m.table.Load().generation }
+	if g := generation(); g != 0 {
+		t.Fatalf("the first table is generation 0, got: %d", g)
+	}
+	const numNodes = 10 * defaultMinMapTableLen * nodesPerMapBucket
+	for i := 0; i < numNodes; i++ {
+		m.Compute(i, func(n node.Node) node.Node {
+			return newTestNode(nm, i, i)
+		})
+	}
+	grown := generation()
+	if grown == 0 {
+		t.Fatal("growing the table did not bump the generation")
+	}
+	if size := m.Size(); size != numNodes {
+		t.Fatalf("size is %d after growing, want %d", size, numNodes)
+	}
+	for i := 0; i < numNodes; i++ {
+		m.Compute(i, func(n node.Node) node.Node {
+			return nil
+		})
+	}
+	if g := generation(); g <= grown {
+		t.Fatalf("shrinking the table did not bump the generation: %d -> %d", grown, g)
+	}
+	if size := m.Size(); size != 0 {
+		t.Fatalf("size is %d after deleting everything", size)
+	}
+}
+
+func TestMapGet_FindsStableKeysDuringResize(t *testing.T) {
+	t.Parallel()
+
+	// A Get observes a key either in the old or in the new generation of the
+	// table, but never in neither: keys that are never deleted are found by
+	// every Get, however many resizes run in between.
+	nm := testNodeManager[int, int]()
+	m := newTestMap(nm)
+	const (
+		stableKeys = 32
+		churnKeys  = 8 * minBucketsPerGoroutine * nodesPerMapBucket
+		numReaders = 4
+		numRounds  = 3
+	)
+	for i := 0; i < stableKeys; i++ {
+		m.Compute(i, func(n node.Node) node.Node {
+			return newTestNode(nm, i, i)
+		})
+	}
+	var (
+		wg   sync.WaitGroup
+		stop atomic.Bool
+	)
+	for r := 0; r < numReaders; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				for i := 0; i < stableKeys; i++ {
+					if n := m.Get(i); n == nil || nm.Value(n) != i {
+						t.Errorf("node %d is missing during a resize", i)
+						return
+					}
+				}
+			}
+		}()
+	}
+	// Churn keys far above the stable range to keep growing and shrinking the table.
+	for round := 0; round < numRounds; round++ {
+		for i := stableKeys; i < stableKeys+churnKeys; i++ {
+			m.Compute(i, func(n node.Node) node.Node {
+				return newTestNode(nm, i, i)
+			})
+		}
+		for i := stableKeys; i < stableKeys+churnKeys; i++ {
+			m.Compute(i, func(n node.Node) node.Node {
+				return nil
+			})
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if m.totalGrowths.Load() == 0 || m.totalShrinks.Load() == 0 {
+		t.Fatalf("growths and shrinks were expected, got %d and %d",
+			m.totalGrowths.Load(), m.totalShrinks.Load())
+	}
+	if size := m.Size(); size != stableKeys {
+		t.Fatalf("size is %d, want %d", size, stableKeys)
+	}
+}
+
 func TestMapParallelCopy(t *testing.T) {
 	t.Parallel()
 
