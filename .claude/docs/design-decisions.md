@@ -134,6 +134,18 @@ Audits read this file **after** recording their findings (Phase 1.5 of the audit
 
 ## Loading and refresh
 
+- **A load is shared on a group detached from every waiter's context.** The loader runs with the
+  group's context (`context.WithoutCancel` of the owning Get's), so a waiter that gives up stops
+  only its own wait; the load goes on as long as another Get, BulkGet or a joined manual refresh
+  waits for it. The group is orphaned only when its last waiter leaves, which cancels the load's
+  context. The owner runs the loader on its own goroutine and cannot leave while blocked inside
+  it, so a small watcher goroutine leaves the group when its context ends. An orphaned load still
+  runs to its end (the load's own reference outlives the waiters) and is refused rather than torn
+  down; a later Get loads the key again. This keeps the error/not-found distinction: the orphan
+  flag changes what happens to a *value*, while a failed load still reports its error and an
+  `ErrNotFound` still means not found. A bulk load links its calls' groups to one coordinator so
+  the bulk is orphaned only once every call has lost its waiters. The group object is attached at
+  `startLoad` and never replaced, which is what lets concurrent BulkGets join without a data race.
 - **A `Get` whose load an invalidation cancelled loads the key again, until its context ends.**
   Returning the loaded value would contradict the `Invalidate`, which reported the key absent,
   and writing it would bring back data read before the change. An error after a fixed number of
@@ -207,9 +219,8 @@ Audits read this file **after** recording their findings (Phase 1.5 of the audit
   `runtime.Goexit` in that code ends the goroutine, which cannot be stopped; the periodic
   clean-up then goes on in a new goroutine with the same ticks (`periodicCleanUp`). A Goexit in
   `Clock.Tick` itself leaves the cache without periodic clean-ups, as a panic of `Tick` does.
-  The exception for a manual refresh is the refresh it runs after a joined load failed for its
-  owner's context (`loadAgain`): the executor is called on a goroutine of the cache, so its
-  panic is logged and becomes the refresh's error, and its `runtime.Goexit` `errRefreshExited`.
+  A manual refresh that joins a load runs on the executor as any refresh does; joining also joins
+  the load's group, which keeps the load alive for the refresh.
 - **The executor must not block the submitter; a deadlock with one that does is the documented
   contract.** Maintenance submits `OnDeletion` while it holds `evictionMutex`, the drain is
   submitted under it (the token hands the lock to a caller-runs drain), and a drain that runs on

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -64,7 +65,7 @@ func TestGroup_FinishOrder(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, shouldLoad := g.startLoad(1, 0)
+	cl, shouldLoad := g.startLoad(1, 0, context.Background())
 	require.True(t, shouldLoad)
 	g.onCommit = func(c *call[int, int]) {
 		require.Same(t, c, g.getCall(1), "committed after the call was deleted")
@@ -86,7 +87,7 @@ func TestGroup_FinishWhenCommitPanics(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, _ := g.startLoad(1, 0)
+	cl, _ := g.startLoad(1, 0, context.Background())
 	g.onCommit = func(*call[int, int]) { panic("weigher") }
 
 	require.Panics(t, func() {
@@ -104,7 +105,7 @@ func TestGroup_FinishWhenCommitExits(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, _ := g.startLoad(1, 0)
+	cl, _ := g.startLoad(1, 0, context.Background())
 	g.onCommit = func(*call[int, int]) { runtime.Goexit() }
 
 	done := make(chan struct{})
@@ -127,7 +128,7 @@ func TestGroup_LoaderFailures(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		cl, _ := g.startLoad(1, 0)
+		cl, _ := g.startLoad(1, 0, context.Background())
 		err := g.doCall(context.Background(), cl, func(context.Context, int) (int, error) { panic("loader") })
 		var pe *panicError
 		require.ErrorAs(t, err, &pe)
@@ -139,7 +140,7 @@ func TestGroup_LoaderFailures(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		cl, _ := g.startLoad(1, 0)
+		cl, _ := g.startLoad(1, 0, context.Background())
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -165,8 +166,8 @@ func TestGroup_BulkResults(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		c1, _ := g.startLoad(1, 0)
-		c2, _ := g.startLoad(2, 0)
+		c1, _ := g.startLoad(1, 0, context.Background())
+		c2, _ := g.startLoad(2, 0, context.Background())
 		calls := map[int]*call[int, int]{1: c1, 2: c2}
 		err := g.doBulkCall(context.Background(), calls, func(context.Context, []int) (map[int]int, error) {
 			return map[int]int{1: 10, 3: 30}, nil
@@ -184,7 +185,7 @@ func TestGroup_BulkResults(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		c1, _ := g.startLoad(1, 0)
+		c1, _ := g.startLoad(1, 0, context.Background())
 		err := g.doBulkCall(context.Background(), map[int]*call[int, int]{1: c1}, func(context.Context, []int) (map[int]int, error) {
 			return nil, ErrNotFound
 		})
@@ -205,9 +206,9 @@ func TestGroup_GoexitWhileFinishingBulkKeepsResults(t *testing.T) {
 	g.onCommit = func(*call[int, int]) {
 		exited.Do(runtime.Goexit)
 	}
-	c1, _ := g.startLoad(1, 0)
-	c2, _ := g.startLoad(2, 0)
-	c3, _ := g.startLoad(3, 0)
+	c1, _ := g.startLoad(1, 0, context.Background())
+	c2, _ := g.startLoad(2, 0, context.Background())
+	c3, _ := g.startLoad(3, 0, context.Background())
 	calls := map[int]*call[int, int]{1: c1, 2: c2, 3: c3}
 	done := make(chan struct{})
 	go func() {
@@ -268,8 +269,8 @@ func TestGroup_Adopt(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, _ := g.startLoad(1, 0)
-	joined, shouldLoad := g.startLoad(1, 0)
+	cl, _ := g.startLoad(1, 0, context.Background())
+	joined, shouldLoad := g.startLoad(1, 0, context.Background())
 	require.False(t, shouldLoad)
 	require.Same(t, cl, joined)
 
@@ -279,6 +280,99 @@ func TestGroup_Adopt(t *testing.T) {
 	require.NoError(t, joined.err)
 	require.Nil(t, g.getCall(1))
 	require.Empty(t, g.committed)
+}
+
+// A load group starts with the owner as its only waiter and a context detached from the owner's
+// own context: cancelling that context changes nothing until the owner's watcher leaves.
+func TestLoadGroup_DetachedFromOwnerContext(t *testing.T) {
+	t.Parallel()
+
+	ownerCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gr := newLoadGroup(ownerCtx)
+	require.False(t, gr.isOrphaned())
+	require.NoError(t, gr.ctx.Err(), "the group inherits the owner's cancellation")
+
+	cancel()
+	select {
+	case <-gr.ctx.Done():
+		t.Fatal("the group's context was cancelled with the owner's")
+	default:
+	}
+	require.False(t, gr.isOrphaned(), "the owner leaving without its watcher does not orphan the group")
+}
+
+// The last waiter to leave orphans a group and cancels its context; a single remaining waiter
+// keeps it alive.
+func TestLoadGroup_OrphanedWhenLastWaiterLeaves(t *testing.T) {
+	t.Parallel()
+
+	gr := newLoadGroup(context.Background())
+	gr.join()
+	gr.leave()
+	require.False(t, gr.isOrphaned(), "one waiter still waits")
+	require.NoError(t, gr.ctx.Err())
+
+	gr.leave()
+	require.True(t, gr.isOrphaned())
+	require.ErrorIs(t, gr.ctx.Err(), context.Canceled)
+}
+
+// A context watcher leaves the group when its context ends, and stops once the load finishes.
+func TestLoadGroup_WatchLeavesOnContextEnd(t *testing.T) {
+	t.Parallel()
+
+	gr := newLoadGroup(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	gr.watch(ctx, gr.done)
+	cancel()
+	require.Eventually(t, gr.isOrphaned, time.Second, time.Millisecond)
+
+	// finish ends the group and closes done, so a watcher added afterwards returns at once.
+	require.True(t, gr.finish())
+	select {
+	case <-gr.done:
+	default:
+		t.Fatal("finish did not close done")
+	}
+}
+
+// A watcher whose load finishes before its context ends leaves through done, not by leaving the
+// group, so it cannot touch a group the load already released.
+func TestLoadGroup_WatchStopsOnFinish(t *testing.T) {
+	t.Parallel()
+
+	gr := newLoadGroup(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gr.watch(ctx, gr.done)
+	require.False(t, gr.finish())
+
+	// The watcher must not leave after finish: the group keeps its single waiter.
+	time.Sleep(20 * time.Millisecond)
+	gr.mu.Lock()
+	waiters := gr.waiters
+	gr.mu.Unlock()
+	require.Equal(t, 1, waiters)
+}
+
+// A bulk coordinator is orphaned only once every linked group has lost its waiters, and gives all
+// of them one shared context.
+func TestBulkCoord_OrphanedAcrossAllGroups(t *testing.T) {
+	t.Parallel()
+
+	g1 := newLoadGroup(context.Background())
+	g2 := newLoadGroup(context.Background())
+	coord := linkBulk([]*loadGroup{g1, g2}, context.Background())
+	require.Same(t, coord.ctx, g1.loadCtx())
+	require.Same(t, coord.ctx, g2.loadCtx())
+	require.False(t, coord.isOrphaned())
+
+	g1.leave()
+	require.False(t, coord.isOrphaned(), "the second group still has a waiter")
+	g2.leave()
+	require.True(t, coord.isOrphaned())
+	require.ErrorIs(t, g1.ctx.Err(), context.Canceled, "the groups share one context")
 }
 
 // A refresh records the node it was requested for.
@@ -315,11 +409,11 @@ func TestGroup_Authoritative(t *testing.T) {
 		want  bool
 	}{
 		{"load over an absent key", func(g *testGroup) (*call[int, int], node.Node) {
-			cl, _ := g.startLoad(1, 0)
+			cl, _ := g.startLoad(1, 0, context.Background())
 			return cl, nil
 		}, true},
 		{"load cancelled by a write", func(g *testGroup) (*call[int, int], node.Node) {
-			cl, _ := g.startLoad(1, 0)
+			cl, _ := g.startLoad(1, 0, context.Background())
 			g.delete(1)
 			return cl, other
 		}, false},
@@ -354,7 +448,7 @@ func TestGroup_Authoritative(t *testing.T) {
 			return &call[int, int]{key: 1, isFake: true}, live
 		}, false},
 		{"fake call while the key has its own load", func(g *testGroup) (*call[int, int], node.Node) {
-			g.startLoad(1, 0)
+			g.startLoad(1, 0, context.Background())
 			return &call[int, int]{key: 1, isFake: true}, nil
 		}, false},
 	}

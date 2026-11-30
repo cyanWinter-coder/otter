@@ -12,7 +12,7 @@ in another order.
 |---|---|---|
 | `cache.evictionMutex` | the eviction policy (queues, sizes, sketch, climber), the timer wheel, `policyWeight`, `queueType`, node `dead` transition | `maintenance` (`performCleanUp`, `scheduleDrainBuffers` and the periodic `cleanUpOnTick` via `TryLock`), `SetMaximum`, `Hottest`/`Coldest`, `WeightedSize`/`GetMaximum` |
 | `hashmap` bucket lock (`internal/hashmap/map.go`, inside `Compute`) | the bucket's slots; every write to a key; node value/weight/deadline/refresh time changes, except a read's `ExpireAfterRead` CAS; the `retired` transition | `set`, `doCompute`, `Invalidate`, `commitCall`, `deleteNodeFromMap`, `SetExpiresAfter`, `SetRefreshableAfter`, `cache.startRefresh` (registers a refresh) |
-| singleflight bucket lock | in-flight `call`s per key | `startLoad`, `startRefresh`, `deleteCall`, `delete`, `deleteOnRemoval`, `succeed` (from `commitCall`, under the `hashmap` bucket lock) |
+| singleflight bucket lock | in-flight `call`s per key | `startLoad`, `startRefresh`, `deleteCall`, `delete`, `deleteOnRemoval` (from `commitCall`, under the `hashmap` bucket lock) |
 
 `hashmap.Get` takes no lock: it reads bucket slots atomically. Readers therefore see a node
 that a writer may be changing or replacing at that moment.
@@ -188,23 +188,25 @@ reweigh task brings the accounted weight to zero.
 
 `group` (`singleflight.go`) owns the lifecycle of a `call`: `Get`/`BulkGet` register one with
 `startLoad`, refreshes with `startRefresh`; waiters block on it until it finishes or their own
-context is done (`waitContext`). A load that fails after its owner's context is done
-(`failedForOwner`) is not shared: a waiter with a live context loads the key again. A caller
-whose context is already done registers no load, so these retries meet only loads whose owner
-gave up while loading. If a manual
-refresh joined it, which happens only under the key's bucket lock (`call.again`), `commitCall`
-registers a refresh in the load's place under that lock (`loadAgain.successor`): a write or an
-invalidation after the request cancels it, as it would have cancelled the load, and the waiters
-that load again join it. `finish` submits it at once, with the first joined refresh's loader, on
-a goroutine of its own, where a panic or `runtime.Goexit` of the executor becomes its error; the
-refreshes that joined the load report its result (`joinedResult`). As any joined refresh, they
-report once `finish` wakes the waiters, before it publishes the write; an owned refresh reports
-after. Refreshes run with `context.WithoutCancel`, so their failures are always shared. Nothing
-that can panic runs between registering a call and the defer in `doCall`/`doBulkCall` that
-finishes it, or the call would stay registered and every later load of its key would wait for
-it: a refresh is detached from cancellation inside them (`WithoutCancel` panics on a nil
-context), and loaders are passed in closures, not as method values (the method value of a nil
-loader panics where it is taken).
+context is done (`waitContext`). A load runs on a `loadGroup` whose context is detached from the
+context of the `Get` that started it (`context.WithoutCancel`), so a waiter cancelling its own
+context stops only its own wait, never the shared load. Each Get/BulkGet is a waiter of the
+group (`join`/`leave`); the Get that owns the load runs the loader itself and cannot leave while
+blocked in it, so a context watcher goroutine (`loadGroup.watch`) leaves it when its context
+ends. The group is orphaned once its last waiter leaves, which cancels the load's context; an
+orphaned load still runs to its end, but `authoritative` refuses its result and a later Get
+loads the key again (`failedForOwner` keeps the error/not-found distinction). A bulk load links
+its calls' groups to one `bulkCoord` (`linkBulk`), set once before the loader runs and never
+replaced, so concurrent BulkGets joining a call race on nothing; the coordinator is orphaned only
+when every linked group has lost its waiters. A manual refresh that joins a load (`refreshKey`,
+`sendAfterJoined`) joins that load's group too, so the load survives the owner that gave up, and
+releases the reference once the call finishes. Refreshes have no group: they run with
+`context.WithoutCancel`, so their failures are always shared. Nothing that can panic runs between
+registering a call and the defer in `doCall`/`doBulkCall` that finishes it, or the call would
+stay registered and every later load of its key would wait for it: a refresh is detached from
+cancellation inside them (`WithoutCancel` panics on a nil context, and a nil context is still nil
+when the defer reads `ctx.Err`), and loaders are passed in closures, not as method values (the
+method value of a nil loader panics where it is taken).
 Refreshes are the exception, since they are registered before the task is handed over: if the
 executor, or the clock read under a later key's bucket lock in `bulkRefreshKeys`, panics or
 calls `runtime.Goexit`, the registered calls are finished with `group.abandon`.

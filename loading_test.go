@@ -1863,7 +1863,7 @@ func TestCache_RefreshDoesNotJoinLoadOfLiveKey(t *testing.T) {
 	})
 	c.cache.singleflight.init()
 	c.Set(1, 1)
-	load, _ := c.cache.singleflight.startLoad(1, 0)
+	load, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 	defer c.cache.singleflight.adopt(load, 1, 0, nil)
 
 	ch := c.Refresh(context.Background(), 1, reloadAdds{})
@@ -2311,7 +2311,8 @@ func TestCache_ComputeCancelOverExpiredEntryKeepsLoad(t *testing.T) {
 }
 
 // joinedLoadFrame matches the frame of a goroutine that waits for a load another goroutine runs.
-var joinedLoadFrame = regexp.MustCompile(`\(\*call\[[^\]]*\]\)\.wait`)
+// A Get/BulkGet waiter blocks in waitContext; a manual refresh's goroutine blocks in wait.
+var joinedLoadFrame = regexp.MustCompile(`\(\*call\[[^\]]*\]\)\.wait(?:Context)?\b`)
 
 // bucketLockFrame matches the frames of a goroutine that waits for a bucket lock of the hash table.
 var bucketLockFrame = regexp.MustCompile(`\(\*Mutex\)\.Lock[\s\S]*hashmap\.\(\*Map\[[^\]]*\]\)\.Compute`)
@@ -2347,6 +2348,49 @@ func waitForFrame(t *testing.T, frame *regexp.Regexp, msg string) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal(msg)
+		}
+		runtime.Gosched()
+	}
+}
+
+// waitForWaiters blocks until the load registered for key has n waiters joined, or fails after a
+// deadline. Unlike waitForJoinedLoad, it does not depend on the joining goroutine being created
+// by the test: a manual refresh joins from a goroutine the cache creates.
+func waitForWaiters(t *testing.T, c *Cache[int, int], key, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if cl := c.cache.singleflight.getCall(key); cl != nil && cl.group != nil {
+			cl.group.mu.Lock()
+			got := cl.group.waiters
+			cl.group.mu.Unlock()
+			if got >= n {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the load of %d has no %d waiters", key, n)
+		}
+		runtime.Gosched()
+	}
+}
+
+// waitForOrphan blocks until the load registered for key has no waiter left, or fails after a
+// deadline.
+func waitForOrphan(t *testing.T, c *Cache[int, int], key int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if cl := c.cache.singleflight.getCall(key); cl != nil && cl.group != nil {
+			cl.group.mu.Lock()
+			orphaned := cl.group.orphaned || cl.group.waiters == 0
+			cl.group.mu.Unlock()
+			if orphaned {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the load of %d was not orphaned", key)
 		}
 		runtime.Gosched()
 	}
@@ -2505,6 +2549,17 @@ func TestCache_GetWithEndedContextDoesNotLoad(t *testing.T) {
 	})
 }
 
+// bulkLoaderTimesTen returns key * 10 for every key.
+func bulkLoaderTimesTen() *testBulkLoader[int, int] {
+	return newTestBulkLoader[int, int](func(_ context.Context, keys []int) (map[int]int, error) {
+		res := make(map[int]int, len(keys))
+		for _, k := range keys {
+			res[k] = k * 10
+		}
+		return res, nil
+	})
+}
+
 func TestCache_BulkGetWithEndedContextDoesNotLoad(t *testing.T) {
 	t.Parallel()
 
@@ -2530,30 +2585,34 @@ func TestCache_BulkGetWithEndedContextDoesNotLoad(t *testing.T) {
 	})
 }
 
-func TestCache_GetReloadsWhenOwnerContextFails(t *testing.T) {
+// The goroutine that started a load gives up: its context is cancelled. The load runs on a group
+// detached from that context and goes on, so a joined Get with a live context takes its value
+// instead of loading the key again. The owner runs the loader itself, so it returns when the
+// loader returns; the joined Get is the one whose value proves the load was not cancelled.
+func TestCache_GetLoadSurvivesCancelledOwner(t *testing.T) {
 	t.Parallel()
 
-	// The goroutine that started a load gives up: its context is cancelled and the loader
-	// fails. A joined Get with a live context loads the key again instead of returning that
-	// failure. The loader's error does not wrap context.Canceled, as an RPC client's may not.
 	c := Must(&Options[int, int]{MaximumSize: 100})
 	ownerCtx, cancelOwner := context.WithCancel(context.Background())
 	defer cancelOwner()
 	started := make(chan struct{})
-	errCancelled := errors.New("rpc: cancelled")
+	release := make(chan struct{})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+	var loads atomic.Uint64
 	tl := newTestLoader[int, int](func(ctx context.Context, key int) (int, error) {
-		if ctx == ownerCtx {
-			close(started)
-			<-ctx.Done()
-			return 0, errCancelled
-		}
+		loads.Add(1)
+		close(started)
+		// The loader ignores the owner's context: only the group can stop it, and a joined Get
+		// keeps the group alive.
+		<-release
 		return key * 10, nil
 	})
 
-	owner := make(chan getResult, 1)
+	ownerDone := make(chan struct{})
 	go func() {
-		v, err := c.Get(ownerCtx, 1, tl)
-		owner <- getResult{v, err}
+		defer close(ownerDone)
+		_, _ = c.Get(ownerCtx, 1, tl)
 	}()
 	<-started
 	waiter := make(chan getResult, 1)
@@ -2561,143 +2620,269 @@ func TestCache_GetReloadsWhenOwnerContextFails(t *testing.T) {
 		v, err := c.Get(context.Background(), 1, tl)
 		waiter <- getResult{v, err}
 	}()
-	waitForJoinedLoad(t)
+	waitForWaiters(t, c, 1, 2)
 	cancelOwner()
+	// The owner's cancelled context cannot stop the shared load; releasing the loader ends both.
+	releaseLoad()
+	<-ownerDone
 
-	require.ErrorIs(t, (<-owner).err, errCancelled)
 	r := <-waiter
 	require.NoError(t, r.err)
 	require.Equal(t, 10, r.value)
-	require.Equal(t, uint64(2), tl.loads.Load())
+	require.Equal(t, uint64(1), loads.Load(), "a joined Get loaded the key again")
 	v, ok := c.GetIfPresent(1)
 	require.True(t, ok)
 	require.Equal(t, 10, v)
 }
 
-func TestCache_BulkGetReloadsWhenOwnerContextFails(t *testing.T) {
+// A loader that respects the group's context still completes for a joined Get once the load's
+// last *waiter* leaves: with a joined Get present, the group is not cancelled when only the
+// owner's context ends.
+func TestCache_GetGroupContextNotCancelledWhileWaiterPresent(t *testing.T) {
 	t.Parallel()
 
 	c := Must(&Options[int, int]{MaximumSize: 100})
 	ownerCtx, cancelOwner := context.WithCancel(context.Background())
 	defer cancelOwner()
 	started := make(chan struct{})
-	tl := newTestLoader[int, int](func(ctx context.Context, _ int) (int, error) {
+	release := make(chan struct{})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+	// The loader watches the context it is given, which is now the group's.
+	tl := newTestLoader[int, int](func(ctx context.Context, key int) (int, error) {
 		close(started)
-		<-ctx.Done()
-		return 0, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-release:
+			return key * 10, nil
+		}
 	})
-	owner := make(chan error, 1)
+
 	go func() {
-		_, err := c.Get(ownerCtx, 1, tl)
-		owner <- err
+		_, _ = c.Get(ownerCtx, 1, tl)
 	}()
 	<-started
+	waiter := make(chan getResult, 1)
+	go func() {
+		v, err := c.Get(context.Background(), 1, tl)
+		waiter <- getResult{v, err}
+	}()
+	waitForWaiters(t, c, 1, 2)
+	cancelOwner()
+	// Give the loader a moment to wrongly notice a cancelled group context.
+	time.Sleep(20 * time.Millisecond)
+	releaseLoad()
 
-	tbl := newTestBulkLoader[int, int](func(_ context.Context, keys []int) (map[int]int, error) {
+	r := <-waiter
+	require.NoError(t, r.err)
+	require.Equal(t, 10, r.value, "the group was cancelled while a waiter was still present")
+	require.Equal(t, uint64(1), tl.loads.Load())
+}
+
+// A BulkGet that loads a key itself keeps its load after its own context is cancelled, as long as
+// another BulkGet has joined it: the shared group outlives either caller.
+func TestCache_BulkGetLoadSurvivesCancelledOwner(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[int, int]{MaximumSize: 100})
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	defer cancelOwner()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+	var loads atomic.Uint64
+	var key1Loads atomic.Uint64
+	closeStarted := sync.OnceFunc(func() { close(started) })
+	loader := func(_ context.Context, keys []int) (map[int]int, error) {
+		loads.Add(1)
+		for _, k := range keys {
+			if k == 1 {
+				key1Loads.Add(1)
+			}
+		}
+		closeStarted()
+		<-release
 		res := make(map[int]int, len(keys))
 		for _, k := range keys {
 			res[k] = k * 10
 		}
 		return res, nil
-	})
+	}
+	tbl := newTestBulkLoader[int, int](loader)
+
+	ownerDone := make(chan struct{})
+	go func() {
+		defer close(ownerDone)
+		_, _ = c.BulkGet(ownerCtx, []int{1}, tbl)
+	}()
+	<-started
+
 	type bulkResult struct {
 		values map[int]int
 		err    error
 	}
 	waiter := make(chan bulkResult, 1)
 	go func() {
-		values, err := c.BulkGet(context.Background(), []int{1, 2}, tbl)
+		values, err := c.BulkGet(context.Background(), []int{1, 2}, newTestBulkLoader[int, int](loader))
 		waiter <- bulkResult{values, err}
 	}()
-	waitForJoinedLoad(t)
+	// The joined BulkGet becomes a second waiter of key 1's load, keeping the shared group alive
+	// after the owner leaves.
+	waitForWaiters(t, c, 1, 2)
 	cancelOwner()
+	releaseLoad()
+	<-ownerDone
 
-	require.ErrorIs(t, <-owner, context.Canceled)
 	r := <-waiter
 	require.NoError(t, r.err)
 	require.Equal(t, map[int]int{1: 10, 2: 20}, r.values)
-	require.Equal(t, uint64(2), tbl.loads.Load())
+	// The second BulkGet still loads its own key 2, but key 1 is loaded exactly once: the joined
+	// BulkGet keeps the shared load rather than start another.
+	require.Equal(t, uint64(2), loads.Load(), "the joined BulkGet did not run its own load")
+	require.Equal(t, uint64(1), key1Loads.Load(), "key 1 was loaded again")
 }
 
-// getWithCancelledOwner starts a Get of key 1 whose load waits for the Get's context to be
-// cancelled and then fails with an error that does not wrap context.Canceled, as an RPC client's
-// may not. A load with any other context returns load(key), or key * 10 if load is nil. cancel
-// cancels the Get's context once the caller has joined the load, and returns the Get's error.
-func getWithCancelledOwner(
-	t *testing.T,
-	c *Cache[int, int],
-	load func(key int) (int, error),
-) (tl *testLoader[int, int], cancel func() error) {
-	t.Helper()
-
-	ownerCtx, cancelOwner := context.WithCancel(context.Background())
-	t.Cleanup(cancelOwner)
-	started := make(chan struct{})
-	tl = newTestLoader[int, int](func(ctx context.Context, key int) (int, error) {
-		if ctx == ownerCtx {
-			close(started)
-			<-ctx.Done()
-			return 0, errors.New("rpc: cancelled")
-		}
-		if load != nil {
-			return load(key)
-		}
-		return key * 10, nil
-	})
-	owner := make(chan error, 1)
-	go func() {
-		_, err := c.Get(ownerCtx, 1, tl)
-		owner <- err
-	}()
-	<-started
-	return tl, func() error {
-		cancelOwner()
-		return <-owner
-	}
-}
-
-// bulkLoaderTimesTen returns key * 10 for every key.
-func bulkLoaderTimesTen() *testBulkLoader[int, int] {
-	return newTestBulkLoader[int, int](func(_ context.Context, keys []int) (map[int]int, error) {
-		res := make(map[int]int, len(keys))
-		for _, k := range keys {
-			res[k] = k * 10
-		}
-		return res, nil
-	})
-}
-
-// A Refresh of an absent key joins a Get's load, and the Get gives up. The refresh, which no
-// context cancels, loads the key again instead of reporting that failure, as a joined Get does,
-// and that Get waits for the refresh rather than load the key a third time. The refresh is
-// registered before Refresh returns, so it has joined the load by then.
-func TestCache_RefreshReloadsWhenOwnerContextFails(t *testing.T) {
+// When the last waiter of a load leaves, its group is cancelled and the load stops: the result is
+// refused and a later Get loads the key again. A loader that respects the context ends at once.
+func TestCache_GetLastWaiterLeavingCancelsTheLoad(t *testing.T) {
 	t.Parallel()
 
-	c := Must(&Options[int, int]{MaximumSize: 100, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
-	tl, cancel := getWithCancelledOwner(t, c, nil)
-	refreshed := c.Refresh(context.Background(), 1, tl)
-	waiter := make(chan getResult, 1)
-	go func() {
-		v, err := c.Get(context.Background(), 1, tl)
-		waiter <- getResult{v, err}
-	}()
-	waitForJoinedLoad(t)
-	require.Error(t, cancel())
+	c := Must(&Options[int, int]{MaximumSize: 100})
+	started := make(chan struct{})
+	groupCancelled := make(chan struct{})
+	var loads atomic.Uint64
+	tl := newTestLoader[int, int](func(ctx context.Context, key int) (int, error) {
+		loads.Add(1)
+		close(started)
+		<-ctx.Done()
+		close(groupCancelled)
+		return 0, ctx.Err()
+	})
 
-	r := <-refreshed
-	require.NoError(t, r.Err)
-	require.Equal(t, 10, r.Value)
-	w := <-waiter
-	require.NoError(t, w.err)
-	require.Equal(t, 10, w.value)
-	require.Equal(t, uint64(2), tl.loads.Load())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan getResult, 1)
+	go func() {
+		v, err := c.Get(ctx, 1, tl)
+		done <- getResult{v, err}
+	}()
+	<-started
+	// The owner is the only waiter and the loader respects the context: leaving cancels the
+	// group, and the loader returns with its error, which the owner receives.
+	cancel()
+	r := <-done
+	require.ErrorIs(t, r.err, context.Canceled)
+	select {
+	case <-groupCancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shared load was not cancelled when its last waiter left")
+	}
+
+	// A Get with a live context does not take the orphaned result: it loads the key again.
+	tl2 := newTestLoader[int, int](func(context.Context, int) (int, error) { return 10, nil })
+	v, err := c.Get(context.Background(), 1, tl2)
+	require.NoError(t, err)
+	require.Equal(t, 10, v)
+	require.Equal(t, uint64(1), tl2.loads.Load())
 	v, ok := c.GetIfPresent(1)
 	require.True(t, ok)
 	require.Equal(t, 10, v)
 }
 
-func TestCache_BulkRefreshReloadsWhenOwnerContextFails(t *testing.T) {
+// A load whose last waiter leaves while the loader ignores the group's cancellation still runs to
+// its end, but its result is refused and a later Get loads the key again.
+func TestCache_GetOrphanedLoadIgnoringContextIsRefused(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[int, int]{MaximumSize: 100})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+	var loads atomic.Uint64
+	tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+		loads.Add(1)
+		close(started)
+		<-release
+		return 10, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan getResult, 1)
+	go func() {
+		v, err := c.Get(ctx, 1, tl)
+		done <- getResult{v, err}
+	}()
+	<-started
+	// The owner is the only waiter. It cannot return before the loader it runs, but its context
+	// watcher leaves the group when its context ends. Wait until the group is orphaned before
+	// letting the loader finish, so the result it returns is the one the cache must refuse.
+	cancel()
+	waitForOrphan(t, c, 1)
+	releaseLoad()
+	<-done
+
+	// The loader finished with no waiter left, so its value is not written.
+	require.Eventually(t, func() bool { return loads.Load() == 1 }, 5*time.Second, time.Millisecond)
+	_, ok := c.GetIfPresent(1)
+	require.False(t, ok, "the orphaned load wrote its value")
+
+	v, err := c.Get(context.Background(), 1, newTestLoader[int, int](func(context.Context, int) (int, error) {
+		return 20, nil
+	}))
+	require.NoError(t, err)
+	require.Equal(t, 20, v)
+}
+
+// A manual refresh that joins a load whose owner gives up reports the load's own result: the load
+// is not restarted, since its group carries the refresh's wait until it finishes.
+func TestCache_RefreshJoinedLoadSurvivesCancelledOwner(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[int, int]{MaximumSize: 100, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	defer cancelOwner()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+	var loads atomic.Uint64
+	tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+		loads.Add(1)
+		close(started)
+		<-release
+		return 10, nil
+	})
+
+	ownerDone := make(chan struct{})
+	go func() {
+		defer close(ownerDone)
+		_, _ = c.Get(ownerCtx, 1, tl)
+	}()
+	<-started
+	// The refresh waits for the load in its own goroutine and keeps the group alive: it is the
+	// load's second waiter after the owner.
+	refreshed := c.Refresh(context.Background(), 1, tl)
+	waitForWaiters(t, c, 1, 2)
+	cancelOwner()
+	// The owner runs the loader itself and returns when it does; the refresh is what proves the
+	// shared load was kept.
+	releaseLoad()
+	<-ownerDone
+
+	r := <-refreshed
+	require.NoError(t, r.Err)
+	require.Equal(t, 10, r.Value)
+	require.Equal(t, uint64(1), loads.Load(), "the refresh restarted the load")
+	v, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, 10, v)
+}
+
+// A bulk manual refresh that joins a load whose owner gives up likewise reports its result, for
+// every key it waited for, without loading any key again.
+func TestCache_BulkRefreshJoinedLoadSurvivesCancelledOwner(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -2705,7 +2890,6 @@ func TestCache_BulkRefreshReloadsWhenOwnerContextFails(t *testing.T) {
 		keys []int
 		want []RefreshResult[int, int]
 	}{
-		// 2 is the refresh's own, and 1 joins the Get's load
 		{name: "mixed", keys: []int{1, 2}, want: []RefreshResult[int, int]{{Key: 1, Value: 10}, {Key: 2, Value: 20}}},
 		{name: "all joined", keys: []int{1}, want: []RefreshResult[int, int]{{Key: 1, Value: 10}}},
 	}
@@ -2714,13 +2898,35 @@ func TestCache_BulkRefreshReloadsWhenOwnerContextFails(t *testing.T) {
 			t.Parallel()
 
 			c := Must(&Options[int, int]{MaximumSize: 100, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
-			_, cancel := getWithCancelledOwner(t, c, nil)
+			ownerCtx, cancelOwner := context.WithCancel(context.Background())
+			defer cancelOwner()
+			started := make(chan struct{})
+			release := make(chan struct{})
+			releaseLoad := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseLoad)
+			var loads atomic.Uint64
+			tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+				loads.Add(1)
+				close(started)
+				<-release
+				return 10, nil
+			})
+			go func() {
+				_, _ = c.Get(ownerCtx, 1, tl)
+			}()
+			<-started
 			tbl := bulkLoaderTimesTen()
 			refreshed := c.BulkRefresh(context.Background(), tt.keys, tbl)
-			require.Error(t, cancel())
+			// The bulk refresh joins key 1's load in a goroutine the cache creates: it is a second
+			// waiter of that load, which keeps the group alive once the owner leaves.
+			waitForWaiters(t, c, 1, 2)
+			cancelOwner()
+			releaseLoad()
 
 			require.ElementsMatch(t, tt.want, <-refreshed)
-			require.Equal(t, uint64(len(tt.keys)), tbl.loads.Load())
+			// Key 1 is loaded once, by the owner's Get: the refresh joins that load rather than
+			// load it again, and the owner giving up does not cancel it.
+			require.Equal(t, uint64(1), tl.loads.Load(), "key 1 was loaded again")
 			v, ok := c.GetIfPresent(1)
 			require.True(t, ok)
 			require.Equal(t, 10, v)
@@ -2728,369 +2934,148 @@ func TestCache_BulkRefreshReloadsWhenOwnerContextFails(t *testing.T) {
 	}
 }
 
-// The refresh that loads the key again is registered when the failed load commits, under the
-// key's bucket lock, so a change of the key that follows the request cancels it as it would
-// have cancelled the load: an invalidation before the load fails leaves nothing to load again,
-// and a write or an invalidation after the failure, while the refresh is being submitted, is
-// kept over what the refresh loads.
-func TestCache_RefreshAfterOwnerContextFailsKeepsLaterChanges(t *testing.T) {
+// A write after the load's owner gives up still wins over what the load returns: the write
+// cancels the call under the key's bucket lock, and a later Get takes the written value.
+func TestCache_WriteAfterOwnerCancelsKeepsLaterChange(t *testing.T) {
 	t.Parallel()
 
-	for _, bulk := range []bool{false, true} {
-		for _, change := range []string{"invalidate before the failure", "set after the failure", "invalidate after the failure"} {
-			t.Run(fmt.Sprintf("bulk=%v/%s", bulk, change), func(t *testing.T) {
-				t.Parallel()
+	for _, change := range []string{"set", "invalidate"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 
-				var armed atomic.Bool
-				entered, release := make(chan struct{}), make(chan struct{})
-				c := Must(&Options[int, int]{
-					MaximumSize:       100,
-					RefreshCalculator: RefreshWriting[int, int](time.Hour),
-					// holds the submission of the refresh that loads the key again
-					Executor: func(fn func()) {
-						if armed.CompareAndSwap(true, false) {
-							close(entered)
-							<-release
-						}
-						go fn()
-					},
-				})
-				tl, cancel := getWithCancelledOwner(t, c, nil)
-				tbl := bulkLoaderTimesTen()
-				var result func() RefreshResult[int, int]
-				if bulk {
-					ch := c.BulkRefresh(context.Background(), []int{1}, tbl)
-					result = func() RefreshResult[int, int] { return (<-ch)[0] }
-				} else {
-					ch := c.Refresh(context.Background(), 1, tl)
-					result = func() RefreshResult[int, int] { return <-ch }
-				}
-
-				switch change {
-				case "invalidate before the failure":
-					c.Invalidate(1)
-					require.Error(t, cancel())
-					require.Error(t, result().Err, "the refresh did not report the failure")
-					require.Equal(t, uint64(1), tl.loads.Load()+tbl.loads.Load(), "the key was loaded again")
-				default:
-					armed.Store(true)
-					require.Error(t, cancel())
-					select {
-					case <-entered:
-					case <-time.After(10 * time.Second):
-						t.Fatal("the key was not loaded again")
-					}
-					if change == "set after the failure" {
-						c.Set(1, 5)
-					} else {
-						c.Invalidate(1)
-					}
-					close(release)
-					require.NoError(t, result().Err)
-				}
-
-				v, ok := c.GetIfPresent(1)
-				if change == "set after the failure" {
-					require.True(t, ok)
-					require.Equal(t, 5, v, "the refresh overwrote the write")
-				} else {
-					require.False(t, ok, "the refresh brought the invalidated key back")
-				}
+			c := Must(&Options[int, int]{MaximumSize: 100})
+			ownerCtx, cancelOwner := context.WithCancel(context.Background())
+			defer cancelOwner()
+			started := make(chan struct{})
+			release := make(chan struct{})
+			releaseLoad := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseLoad)
+			tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+				close(started)
+				<-release
+				return 10, nil
 			})
-		}
+			go func() {
+				_, _ = c.Get(ownerCtx, 1, tl)
+			}()
+			<-started
+			cancelOwner()
+			if change == "set" {
+				c.Set(1, 5)
+			} else {
+				c.Invalidate(1)
+			}
+			releaseLoad()
+
+			v, ok := c.GetIfPresent(1)
+			if change == "set" {
+				require.True(t, ok)
+				require.Equal(t, 5, v, "the load overwrote the write")
+			} else {
+				require.False(t, ok, "the load brought the invalidated key back")
+			}
+		})
 	}
 }
 
-// The refresh that loads the key again is submitted on a goroutine of the cache. If the
-// executor panics or calls runtime.Goexit there, the refresh reports that as its error instead
-// of crashing the program or never reporting, and the key loads afterwards. A loader that calls
-// runtime.Goexit under a caller-runs executor is reported as such.
-func TestCache_RefreshAfterOwnerContextFailsReportsFailures(t *testing.T) {
-	t.Parallel()
-
-	for _, mode := range []string{"executor panics", "executor exits", "loader exits"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-
-			var armed, loaderExits atomic.Bool
-			logger := &recordingLogger{}
-			c := Must(&Options[int, int]{
-				MaximumSize:       100,
-				RefreshCalculator: RefreshWriting[int, int](time.Hour),
-				Logger:            logger,
-				Executor: func(fn func()) {
-					if armed.CompareAndSwap(true, false) {
-						switch mode {
-						case "executor panics":
-							panic("executor failed")
-						case "executor exits":
-							runtime.Goexit()
-						}
-					}
-					fn()
-				},
-			})
-			tl, cancel := getWithCancelledOwner(t, c, func(key int) (int, error) {
-				if loaderExits.CompareAndSwap(true, false) {
-					runtime.Goexit()
-				}
-				return key * 10, nil
-			})
-			refreshed := c.Refresh(context.Background(), 1, tl)
-			armed.Store(true)
-			loaderExits.Store(mode == "loader exits")
-			require.Error(t, cancel())
-
-			r := <-refreshed
-			require.Equal(t, 1, r.Key)
-			switch mode {
-			case "executor panics":
+// A failure of a load while one of its waiters still has a live context is a failure of the key,
+// shared with that waiter: the key is not loaded again. A panic is shared the same way.
+func TestCache_GetWaiterSharesFailureOfTheKey(t *testing.T) {
+	// The subtests are not parallel: waitForJoinedLoad cannot tell their goroutines apart.
+	errLoad := errors.New("load failed")
+	tests := []struct {
+		name  string
+		fail  func() error
+		check func(t *testing.T, err error)
+	}{
+		{
+			name: "error",
+			fail: func() error { return errLoad },
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				require.ErrorIs(t, err, errLoad)
+			},
+		},
+		{
+			name: "panic",
+			fail: func() error { panic("boom") },
+			check: func(t *testing.T, err error) {
+				t.Helper()
 				var pe *panicError
-				require.ErrorAs(t, r.Err, &pe)
-				// logged once the panic leaves submitRefresh, which has finished the refresh by then
-				require.Eventually(t, func() bool {
-					return slices.Contains(logger.get(), "Panicked while starting a refresh")
-				}, 10*time.Second, time.Millisecond)
-			case "executor exits":
-				require.ErrorIs(t, r.Err, errRefreshExited)
-			default:
-				require.ErrorIs(t, r.Err, errLoaderExited)
-			}
-			completes(t, "a Get after the failure", func() {
-				v, err := c.Get(context.Background(), 1, tl)
-				require.NoError(t, err)
-				require.Equal(t, 10, v)
-			})
-		})
+				require.ErrorAs(t, err, &pe)
+			},
+		},
 	}
-}
-
-// A bulk refresh that has joined the load of an earlier key and then fails on the clock, under
-// a later key's bucket lock, still has the load loaded again once it fails: every later load of
-// the key would wait for the refresh registered in its place otherwise.
-func TestCache_ClockFailureInBulkRefreshStillRunsRefreshAfterJoinedLoad(t *testing.T) {
-	t.Parallel()
-
-	for _, goexit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("goexit=%v", goexit), func(t *testing.T) {
-			t.Parallel()
-
-			clock := &exitingClock{nonTickingClock: newNonTickingClock(), goexit: goexit}
-			c := Must(&Options[int, int]{
-				MaximumSize:       100,
-				RefreshCalculator: RefreshWriting[int, int](time.Hour),
-				Clock:             clock,
-				Logger:            &recordingLogger{},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Must(&Options[int, int]{MaximumSize: 100})
+			started := make(chan struct{})
+			release := make(chan struct{})
+			tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+				close(started)
+				<-release
+				return 0, tt.fail()
 			})
-			tl, cancel := getWithCancelledOwner(t, c, nil)
-			tbl := bulkLoaderTimesTen()
-
-			// fails once the refresh has joined the load of key 1, while key 2 is registered
-			afterJoin := func() bool {
-				cl := c.cache.singleflight.getCall(1)
-				return cl != nil && !cl.isRefresh && cl.again != nil
-			}
-			clock.fail.Store(&afterJoin)
-			done := make(chan struct{})
 			go func() {
-				defer close(done)
 				defer func() { _ = recover() }()
-				c.BulkRefresh(context.Background(), []int{1, 2}, tbl)
+				_, _ = c.Get(context.Background(), 1, tl)
 			}()
-			<-done
-			clock.fail.Store(nil)
-			require.Error(t, cancel())
-
-			completes(t, "a Get after the joined load failed", func() {
-				v, err := c.Get(context.Background(), 1, tl)
-				require.NoError(t, err)
-				require.Equal(t, 10, v)
-			})
-			require.Equal(t, uint64(1), tbl.loads.Load(), "the refresh after the joined load did not run")
-		})
-	}
-}
-
-// A bulk refresh of [1, 2] joins the load of 1 and registers 2. If the executor fails while it
-// is handed the refresh of 2, the load of 1 is still loaded again once it fails: the refresh
-// registered in its place does not wait for the task that never runs.
-func TestCache_ExecutorFailureInBulkRefreshStillLoadsJoinedKeyAgain(t *testing.T) {
-	t.Parallel()
-
-	for _, goexit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("goexit=%v", goexit), func(t *testing.T) {
-			t.Parallel()
-
-			var failing atomic.Bool
-			c := Must(&Options[int, int]{
-				MaximumSize:       100,
-				RefreshCalculator: RefreshWriting[int, int](time.Hour),
-				Executor: func(fn func()) {
-					if failing.CompareAndSwap(true, false) {
-						if goexit {
-							runtime.Goexit()
-						}
-						panic("executor failed")
-					}
-					go fn()
-				},
-			})
-			tl, cancel := getWithCancelledOwner(t, c, nil)
-			tbl := bulkLoaderTimesTen()
-			failing.Store(true)
-			done := make(chan struct{})
+			<-started
+			waiter := make(chan getResult, 1)
 			go func() {
-				defer close(done)
-				defer func() { _ = recover() }()
-				c.BulkRefresh(context.Background(), []int{1, 2}, tbl)
-			}()
-			<-done
-			require.Error(t, cancel())
-
-			completes(t, "a Get after the joined load failed", func() {
 				v, err := c.Get(context.Background(), 1, tl)
-				require.NoError(t, err)
-				require.Equal(t, 10, v)
-			})
+				waiter <- getResult{v, err}
+			}()
+			waitForJoinedLoad(t)
+			close(release)
+
+			tt.check(t, (<-waiter).err)
+			require.Equal(t, uint64(1), tl.loads.Load())
 		})
 	}
 }
 
-// The refresh registered in place of a joined load that failed runs as soon as the load fails,
-// not after the bulk refresh's own load of other keys: a Get of the key waits for it.
-func TestCache_RefreshAfterOwnerContextFailsDoesNotWaitForOtherKeys(t *testing.T) {
+// A value written while a joined load runs is in the cache when the load ends, so a BulkGet
+// returns it instead of loading the key again over it.
+func TestCache_BulkGetTakesValueWrittenDuringLoad(t *testing.T) {
 	t.Parallel()
 
-	c := Must(&Options[int, int]{MaximumSize: 100, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
-	tl, cancel := getWithCancelledOwner(t, c, nil)
+	c := Must(&Options[int, int]{MaximumSize: 100})
+	started := make(chan struct{})
 	release := make(chan struct{})
-	tbl := newTestBulkLoader[int, int](func(_ context.Context, keys []int) (map[int]int, error) {
-		if slices.Contains(keys, 2) {
-			<-release
-		}
-		res := make(map[int]int, len(keys))
-		for _, k := range keys {
-			res[k] = k * 10
-		}
-		return res, nil
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+	tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+		close(started)
+		<-release
+		return 10, nil
 	})
-	refreshed := c.BulkRefresh(context.Background(), []int{1, 2}, tbl)
-	require.Error(t, cancel())
+	go func() {
+		_, _ = c.Get(context.Background(), 1, tl)
+	}()
+	<-started
 
-	completes(t, "a Get of the joined key while the load of another key is in flight", func() {
-		v, err := c.Get(context.Background(), 1, tl)
-		require.NoError(t, err)
-		require.Equal(t, 10, v)
-	})
-	close(release)
-	require.ElementsMatch(t, []RefreshResult[int, int]{{Key: 1, Value: 10}, {Key: 2, Value: 20}}, <-refreshed)
-}
-
-// Several refreshes that join one failed load all report the result of the one refresh
-// registered in its place, which runs with the loader of the first of them.
-func TestCache_SeveralRefreshesShareTheLoadAfterOwnerContextFails(t *testing.T) {
-	t.Parallel()
-
-	c := Must(&Options[int, int]{MaximumSize: 100, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
-	tl, cancel := getWithCancelledOwner(t, c, nil)
 	tbl := bulkLoaderTimesTen()
-	first := c.Refresh(context.Background(), 1, tl)
-	second := c.Refresh(context.Background(), 1, tl)
-	bulk := c.BulkRefresh(context.Background(), []int{1}, tbl)
-	require.Error(t, cancel())
-
-	for _, r := range []RefreshResult[int, int]{<-first, <-second, (<-bulk)[0]} {
-		require.NoError(t, r.Err)
-		require.Equal(t, 10, r.Value)
+	type bulkResult struct {
+		values map[int]int
+		err    error
 	}
-	require.Equal(t, uint64(2), tl.loads.Load())
+	waiter := make(chan bulkResult, 1)
+	go func() {
+		values, err := c.BulkGet(context.Background(), []int{1}, tbl)
+		waiter <- bulkResult{values, err}
+	}()
+	waitForJoinedLoad(t)
+	c.Set(1, 99)
+	releaseLoad()
+
+	r := <-waiter
+	require.NoError(t, r.err)
+	require.Equal(t, map[int]int{1: 99}, r.values)
 	require.Zero(t, tbl.loads.Load())
-}
-
-// The refresh registered in place of a failed load that a refresh joined fills the key in every
-// configuration, whether the key is absent or holds an expired entry, which the refresh replaces.
-func TestCache_RefreshReloadsWhenOwnerContextFailsInEveryConfiguration(t *testing.T) {
-	t.Parallel()
-
-	for _, expired := range []bool{false, true} {
-		for _, bulk := range []bool{false, true} {
-			t.Run(fmt.Sprintf("expired=%v/bulk=%v", expired, bulk), func(t *testing.T) {
-				t.Parallel()
-
-				spec := cacheSpec{refresh: withRefresh, population: allPopulations, executor: allExecutors}
-				if expired {
-					spec.expiry = withExpiry
-				}
-				forEachSpec(t, spec, func(t *testing.T, cc *cacheContext) {
-					if expired {
-						cc.cache.Set(1, -1)
-						cc.advance(2 * specExpiry)
-					} else {
-						cc.cache.Invalidate(1)
-					}
-					ownerCtx, cancelOwner := context.WithCancel(context.Background())
-					defer cancelOwner()
-					started := make(chan struct{})
-					tl := newTestLoader[int, int](func(ctx context.Context, key int) (int, error) {
-						if ctx == ownerCtx {
-							close(started)
-							<-ctx.Done()
-							return 0, errors.New("rpc: cancelled")
-						}
-						return key * 10, nil
-					})
-					owner := make(chan error, 1)
-					go func() {
-						_, err := cc.cache.GetContext(ownerCtx, 1, tl)
-						owner <- err
-					}()
-					<-started
-
-					var receive func() (RefreshResult[int, int], bool)
-					if bulk {
-						ch := cc.cache.BulkRefreshContext(context.Background(), []int{1}, bulkLoaderTimesTen())
-						receive = func() (RefreshResult[int, int], bool) {
-							select {
-							case rs := <-ch:
-								return rs[0], true
-							default:
-								return RefreshResult[int, int]{}, false
-							}
-						}
-					} else {
-						ch := cc.cache.Refresh(1, tl)
-						receive = func() (RefreshResult[int, int], bool) {
-							select {
-							case r := <-ch:
-								return r, true
-							default:
-								return RefreshResult[int, int]{}, false
-							}
-						}
-					}
-					cancelOwner()
-					require.Error(t, <-owner)
-
-					// queued tasks run only when the test runs them
-					deadline := time.Now().Add(10 * time.Second)
-					r, ok := receive()
-					for ; !ok; r, ok = receive() {
-						require.True(t, time.Now().Before(deadline), "the refresh did not report")
-						cc.run()
-						time.Sleep(time.Millisecond)
-					}
-					require.NoError(t, r.Err)
-					require.Equal(t, 10, r.Value)
-					// A joined refresh reports before its write is published, and the load is
-					// counted after: the checks at the end need the policies to have the key.
-					require.Eventually(t, func() bool {
-						return cc.stats.Snapshot().LoadSuccesses == 1
-					}, 10*time.Second, time.Millisecond)
-					cc.requireValue(t, 1, 10)
-				})
-			})
-		}
-	}
+	v, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, 99, v)
 }
 
 func TestCache_BulkGetKeepsResultOfJoinedLoadOfKeyItsLoaderReturns(t *testing.T) {
@@ -3119,19 +3104,23 @@ func TestCache_BulkGetKeepsResultOfJoinedLoadOfKeyItsLoaderReturns(t *testing.T)
 		return waiter, called
 	}
 
-	t.Run("joined load fails for its owner's context", func(t *testing.T) {
+	t.Run("joined load survives its owner's cancelled context", func(t *testing.T) {
 		t.Parallel()
 
+		// The owner's context is detached from the shared load: cancelling it stops only the
+		// owner's Get, and the BulkGet that joined the load still takes its value.
 		c := Must(&Options[int, int]{MaximumSize: 100})
 		ownerCtx, cancelOwner := context.WithCancel(context.Background())
 		defer cancelOwner()
 		started, release := make(chan struct{}), make(chan struct{})
+		var loads atomic.Uint64
 		owner := make(chan error, 1)
 		go func() {
 			_, err := c.Get(ownerCtx, 2, LoaderFunc[int, int](func(ctx context.Context, _ int) (int, error) {
+				loads.Add(1)
 				close(started)
 				<-release
-				return 0, ctx.Err()
+				return 20, nil
 			}))
 			owner <- err
 		}()
@@ -3143,10 +3132,13 @@ func TestCache_BulkGetKeepsResultOfJoinedLoadOfKeyItsLoaderReturns(t *testing.T)
 		cancelOwner()
 		close(release)
 
-		require.ErrorIs(t, <-owner, context.Canceled)
+		// The owner runs the loader itself, which succeeds: its cancelled context no longer fails
+		// the detached load, so the owner gets its value rather than a context error.
+		require.NoError(t, <-owner)
 		r := <-waiter
 		require.NoError(t, r.err)
 		require.Equal(t, map[int]int{1: 10, 2: 20}, r.values)
+		require.Equal(t, uint64(1), loads.Load(), "the key was loaded again after the owner gave up")
 	})
 
 	t.Run("joined load fails", func(t *testing.T) {
@@ -3214,118 +3206,6 @@ func TestCache_BulkGetKeepsResultOfJoinedLoadOfKeyItsLoaderReturns(t *testing.T)
 		require.NoError(t, r.err)
 		require.Equal(t, map[int]int{1: 10, 2: 20}, r.values)
 	})
-}
-
-func TestCache_GetWaiterSharesFailureOfTheKey(t *testing.T) {
-	// Only a failure after the owner's context is done is retried. A failure while it is live,
-	// and a panic of the loader, belong to the key and are shared with the joined Get. The
-	// subtests are not parallel: waitForJoinedLoad cannot tell their goroutines apart.
-	errLoad := errors.New("load failed")
-	tests := []struct {
-		name        string
-		cancelOwner bool
-		fail        func() error
-		check       func(t *testing.T, err error)
-	}{
-		{
-			name: "live owner context",
-			fail: func() error { return errLoad },
-			check: func(t *testing.T, err error) {
-				t.Helper()
-				require.ErrorIs(t, err, errLoad)
-			},
-		},
-		{
-			name:        "panic after the owner context is done",
-			cancelOwner: true,
-			fail:        func() error { panic("boom") },
-			check: func(t *testing.T, err error) {
-				t.Helper()
-				var pe *panicError
-				require.ErrorAs(t, err, &pe)
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := Must(&Options[int, int]{MaximumSize: 100})
-			ownerCtx, cancelOwner := context.WithCancel(context.Background())
-			defer cancelOwner()
-			started := make(chan struct{})
-			release := make(chan struct{})
-			tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
-				close(started)
-				<-release
-				return 0, tt.fail()
-			})
-			go func() {
-				defer func() { _ = recover() }()
-				_, _ = c.Get(ownerCtx, 1, tl)
-			}()
-			<-started
-			waiter := make(chan getResult, 1)
-			go func() {
-				v, err := c.Get(context.Background(), 1, tl)
-				waiter <- getResult{v, err}
-			}()
-			waitForJoinedLoad(t)
-			if tt.cancelOwner {
-				cancelOwner()
-			}
-			close(release)
-
-			tt.check(t, (<-waiter).err)
-			require.Equal(t, uint64(1), tl.loads.Load())
-		})
-	}
-}
-
-func TestCache_BulkGetRetryTakesValueWrittenDuringFailedLoad(t *testing.T) {
-	t.Parallel()
-
-	// A key written while the joined load ran is in the cache when that load fails for its
-	// owner's context, so BulkGet returns it instead of loading the key again over it.
-	c := Must(&Options[int, int]{MaximumSize: 100})
-	ownerCtx, cancelOwner := context.WithCancel(context.Background())
-	defer cancelOwner()
-	started := make(chan struct{})
-	tl := newTestLoader[int, int](func(ctx context.Context, _ int) (int, error) {
-		close(started)
-		<-ctx.Done()
-		return 0, ctx.Err()
-	})
-	go func() {
-		_, _ = c.Get(ownerCtx, 1, tl)
-	}()
-	<-started
-
-	tbl := newTestBulkLoader[int, int](func(_ context.Context, keys []int) (map[int]int, error) {
-		res := make(map[int]int, len(keys))
-		for _, k := range keys {
-			res[k] = k * 10
-		}
-		return res, nil
-	})
-	type bulkResult struct {
-		values map[int]int
-		err    error
-	}
-	waiter := make(chan bulkResult, 1)
-	go func() {
-		values, err := c.BulkGet(context.Background(), []int{1}, tbl)
-		waiter <- bulkResult{values, err}
-	}()
-	waitForJoinedLoad(t)
-	c.Set(1, 99)
-	cancelOwner()
-
-	r := <-waiter
-	require.NoError(t, r.err)
-	require.Equal(t, map[int]int{1: 99}, r.values)
-	require.Zero(t, tbl.loads.Load())
-	v, ok := c.GetIfPresent(1)
-	require.True(t, ok)
-	require.Equal(t, 99, v)
 }
 
 func TestCache_ReadDoesNotRefreshAgain(t *testing.T) {
@@ -3438,7 +3318,7 @@ func TestCache_RemovalDropsCommittedLoad(t *testing.T) {
 			c.cache.singleflight.init()
 
 			// The load writes its value; its call is deleted and its waiters woken only after.
-			cl, shouldLoad := c.cache.singleflight.startLoad(1, 0)
+			cl, shouldLoad := c.cache.singleflight.startLoad(1, 0, context.Background())
 			require.True(t, shouldLoad)
 			cl.value = 10
 			c.cache.commitCall(cl)
@@ -3467,7 +3347,7 @@ func TestCache_RemovalKeepsLoadInFlight(t *testing.T) {
 	c := Must(&Options[int, int]{MaximumSize: 100})
 	c.Set(1, 1)
 	c.cache.singleflight.init()
-	cl, shouldLoad := c.cache.singleflight.startLoad(1, 0)
+	cl, shouldLoad := c.cache.singleflight.startLoad(1, 0, context.Background())
 	require.True(t, shouldLoad)
 
 	c.cache.evictNode(c.cache.hashmap.Get(1))
@@ -3648,7 +3528,7 @@ func TestCache_LoadKeepsValueWrittenBeforeItsRegistration(t *testing.T) {
 				// The load is registered after the write: as if the Get had missed the key before
 				// the write stored its value.
 				c.Set(1, 2)
-				cl, shouldLoad := c.cache.singleflight.startLoad(1, 0)
+				cl, shouldLoad := c.cache.singleflight.startLoad(1, 0, context.Background())
 				require.True(t, shouldLoad)
 
 				if bulk {
@@ -4378,7 +4258,7 @@ func TestCache_GetDoesNotTakeLoadedValueExpiredBeforeIt(t *testing.T) {
 		{
 			name: "written",
 			start: func(c *Cache[int, int]) func() {
-				cl, _ := c.cache.singleflight.startLoad(1, 0)
+				cl, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 				cl.value = 1
 				m := c.cache.commitCall(cl)
 				return func() {
@@ -4392,7 +4272,7 @@ func TestCache_GetDoesNotTakeLoadedValueExpiredBeforeIt(t *testing.T) {
 			name: "written during the load",
 			start: func(c *Cache[int, int]) func() {
 				c.Set(1, 3)
-				cl, _ := c.cache.singleflight.startLoad(1, 0)
+				cl, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 				cl.value = 1
 				m := c.cache.commitCall(cl)
 				return func() {
@@ -4406,7 +4286,7 @@ func TestCache_GetDoesNotTakeLoadedValueExpiredBeforeIt(t *testing.T) {
 			name: "adopted",
 			start: func(c *Cache[int, int]) func() {
 				c.Set(1, 3)
-				cl, _ := c.cache.singleflight.startLoad(1, 0)
+				cl, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 				value, expiresAt, n := c.cache.readForAdoption(cl, c.cache.clock.NowNano())
 				return func() {
 					c.cache.singleflight.adopt(cl, value, expiresAt, n)
@@ -4483,7 +4363,7 @@ func TestCache_GetDoesNotTakeLoadedValueExpiredAtZero(t *testing.T) {
 		Executor: func(func()) {},
 	})
 	c.cache.singleflight.init()
-	cl, _ := c.cache.singleflight.startLoad(1, 0)
+	cl, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 	cl.value = 1
 	m := c.cache.commitCall(cl)
 	clock.now.Store(1)
@@ -4608,7 +4488,7 @@ func TestCache_LoadRegisteredWhileInvalidationIsAppliedDoesNotAdoptOldValue(t *t
 					// A Get registers its load, looks the key up and re-checks it: the node is
 					// still there. The listener runs under the bucket lock, so nothing here may
 					// fail the test.
-					adopting, _ = c.cache.singleflight.startLoad(1, 0)
+					adopting, _ = c.cache.singleflight.startLoad(1, 0, context.Background())
 					sawOld = c.cache.getNodeQuietly(1, c.cache.clock.NowNano()) != nil
 					go func() {
 						_, _, n := c.cache.readForAdoption(adopting, c.cache.clock.NowNano())
@@ -4656,7 +4536,7 @@ func TestCache_EvictionDropsLoadThatAdoptedItsValue(t *testing.T) {
 		c.cache.singleflight.init()
 		c.Set(1, 1)
 		n := c.cache.getNodeQuietly(1, c.cache.clock.NowNano())
-		cl, _ := c.cache.singleflight.startLoad(1, 0)
+		cl, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 		value, expiresAt, live := c.cache.readForAdoption(cl, c.cache.clock.NowNano())
 		require.NotNil(t, live)
 		require.Equal(t, 1, value)
@@ -4675,7 +4555,7 @@ func TestCache_EvictionDropsLoadThatAdoptedItsValue(t *testing.T) {
 		c.cache.singleflight.init()
 		c.Set(1, 1)
 		n := c.cache.getNodeQuietly(1, c.cache.clock.NowNano())
-		cl, _ := c.cache.singleflight.startLoad(1, 0)
+		cl, _ := c.cache.singleflight.startLoad(1, 0, context.Background())
 		c.cache.evictNode(n) // after the lock-free check found the value
 		_, _, live := c.cache.readForAdoption(cl, c.cache.clock.NowNano())
 		require.Nil(t, live)

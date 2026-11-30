@@ -37,8 +37,9 @@ type call[K comparable, V any] struct {
 	isRefresh  bool
 	isNotFound bool
 	isFake     bool
-	// ownerCtxDone reports that the context the loader ran with had ended by the time it
-	// returned.
+	// ownerCtxDone reports that the load's shared group had no waiter left by the time it
+	// returned, so its failure most likely comes from the group's cancellation rather than the
+	// key (see failedForOwner).
 	ownerCtxDone bool
 	// committed reports that the cache has decided what the call writes. It is written under
 	// the key's bucket lock in the cache's hash table, before the value is published, and read
@@ -51,10 +52,9 @@ type call[K comparable, V any] struct {
 	// written before done is closed: under the key's bucket lock by commitCall, and by abandon,
 	// which no commit can follow.
 	refused bool
-	// again is set when a manual refresh joins this load, under the key's bucket lock, where
-	// commitCall reads it: a refresh joins a load only under that lock (see cache.startRefresh),
-	// so either commitCall sees it or the load has committed and the refresh does not join it.
-	again *loadAgain[K, V]
+	// group is the shared lifecycle of a load's waiters, detached from every waiter's own
+	// context. It is nil for a refresh, a fake call and a call the tests run directly.
+	group *loadGroup
 	// expiresAt is when the value that the call hands to its waiters from the cache, the one it
 	// wrote or the live one it found, expires, and node is the node that held the value then;
 	// node is nil if the call hands none, and expiresAt is 0 if entries do not expire. A waiter
@@ -66,14 +66,182 @@ type call[K comparable, V any] struct {
 	invalidations uint64
 }
 
-// loadAgain is how a load that a manual refresh joined is loaded again if it fails for its
-// owner's context (failedForOwner), which says nothing about the key: commitCall registers
-// successor, a refresh, in the load's place, and finish has it run with submit, the first
-// refresh's to join, on a goroutine of its own. The refreshes that joined the load report the
-// successor's result (cache.joinedResult). successor is written before the load's done is closed.
-type loadAgain[K comparable, V any] struct {
-	submit    func(s *call[K, V])
-	successor *call[K, V]
+// loadGroup is the lifecycle a load shares with its waiters. The load runs with the group's
+// context, which carries the owner's values but none of its cancellation or deadline. A waiter
+// cancels only its own wait, and the group is orphaned once its last waiter leaves, which
+// cancels the load's context. The load's own reference is separate: it keeps the group and its
+// result alive until the loader returns, whatever the waiters do, so an orphaned load still runs
+// to its end and is refused rather than torn down mid-flight.
+//
+// A bulk load does not replace the groups startLoad made for its calls: it links them to one
+// bulk coordinator, set once before the loader runs and never changed, so concurrent BulkGets can
+// join a call's group without a data race on the call itself.
+type loadGroup struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu sync.Mutex
+	// waiters is one for each Get or BulkGet still waiting for the load, including the Get that
+	// runs it. It reaches zero only when every waiter has left. A group with no waiters is
+	// orphaned: its result writes nothing, and a Get that joined it loads the key again.
+	waiters  int
+	orphaned bool
+	// done is closed once the load has released its own reference, so a waiter's context watcher
+	// does not outlive the group it would leave.
+	done chan struct{}
+	// bulk links the calls of one bulk load. It is set once, before the loader runs, and read
+	// afterwards, so it needs no synchronization beyond that happens-before.
+	bulk *bulkCoord
+}
+
+// bulkCoord coordinates the calls of one bulk load. The bulk loader runs with one context, shared
+// through the linked groups, and ends when the last waiter of every linked group has left, or
+// when the bulk load finishes. finished is latched by finish so the orphan decision is stable at
+// commit time.
+type bulkCoord struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu       sync.Mutex
+	groups   []*loadGroup
+	finished bool
+}
+
+// newLoadGroup returns a group whose context keeps the values of ownerCtx but not its
+// cancellation or deadline, as a refresh does (context.WithoutCancel). It starts with one
+// waiter, the Get that runs the load.
+func newLoadGroup(ownerCtx context.Context) *loadGroup {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ownerCtx))
+	return &loadGroup{ctx: ctx, cancel: cancel, waiters: 1, done: make(chan struct{})}
+}
+
+// linkBulk joins the groups of a bulk load's calls to one coordinator and gives them its context.
+// It runs once, in the BulkGet that registered the calls, before any waiter joins them and before
+// the bulk loader runs, so neither field changes afterwards.
+func linkBulk(groups []*loadGroup, ownerCtx context.Context) *bulkCoord {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ownerCtx))
+	b := &bulkCoord{ctx: ctx, cancel: cancel, groups: groups}
+	for _, g := range groups {
+		g.bulk = b
+		g.ctx = ctx
+		g.cancel = cancel
+	}
+	return b
+}
+
+// loadCtx is the context the load runs with: the bulk coordinator's for a linked group, the
+// group's own otherwise.
+func (g *loadGroup) loadCtx() context.Context {
+	if g.bulk != nil {
+		return g.bulk.ctx
+	}
+	return g.ctx
+}
+
+// join registers a waiter. A caller whose own context has already ended does not join: it must
+// not keep a group whose other waiters have left alive.
+func (g *loadGroup) join() {
+	g.mu.Lock()
+	g.waiters++
+	g.mu.Unlock()
+}
+
+// leave deregisters a waiter. The last one orphans the group and cancels its context, which stops
+// a loader that respects it: nobody waits for the load any more.
+func (g *loadGroup) leave() {
+	g.mu.Lock()
+	g.waiters--
+	if g.waiters == 0 {
+		g.orphaned = true
+		g.cancel()
+	}
+	g.mu.Unlock()
+}
+
+// watch leaves the group when waiterCtx ends or the load finishes, whichever comes first. It runs
+// on its own goroutine because the Get that owns the load runs the loader itself and cannot leave
+// while blocked inside it. stop closes once the load has released its reference, so a watcher of
+// a load that has finished does not touch a group another caller may have left already.
+func (g *loadGroup) watch(waiterCtx context.Context, stop <-chan struct{}) {
+	if waiterCtx.Done() == nil {
+		// A context that is never cancelled needs no watcher; the load's finish ends the group.
+		return
+	}
+	go func() {
+		select {
+		case <-waiterCtx.Done():
+			g.leave()
+		case <-stop:
+		}
+	}()
+}
+
+// isOrphaned reports whether the bulk load has lost every waiter across its linked groups.
+func (b *bulkCoord) isOrphaned() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.finished {
+		return b.orphanedLocked()
+	}
+	return b.orphanedLocked()
+}
+
+// orphanedLocked reports whether every linked group has no waiter left; the caller holds b.mu or
+// runs before the coordinator is shared.
+func (b *bulkCoord) orphanedLocked() bool {
+	for _, g := range b.groups {
+		g.mu.Lock()
+		empty := g.waiters == 0
+		g.mu.Unlock()
+		if !empty {
+			return false
+		}
+	}
+	return true
+}
+
+// finish releases the bulk load's own reference: it ends every watcher and cancels the shared
+// context, latching whether every linked group had lost its waiters by then.
+func (b *bulkCoord) finish() bool {
+	b.mu.Lock()
+	b.finished = true
+	orphaned := b.orphanedLocked()
+	b.mu.Unlock()
+	for _, g := range b.groups {
+		close(g.done)
+	}
+	b.cancel()
+	return orphaned
+}
+
+// finish releases the load's own reference: it closes done, ending every watcher, and cancels a
+// context whose last waiter has not, so a loader that ignores orphaning still stops once the load
+// is over. It reports whether the group was orphaned, i.e. had no waiter left, by the time the
+// load finished: either a waiter left earlier, or the last one leaves in the race with this call,
+// since the waiters counter is read under the same lock the waiters use.
+func (g *loadGroup) finish() bool {
+	g.mu.Lock()
+	if g.waiters == 0 {
+		g.orphaned = true
+	}
+	orphaned := g.orphaned
+	g.mu.Unlock()
+	close(g.done)
+	g.cancel()
+	return orphaned
+}
+
+// isOrphaned reports that the load has no waiter left. A linked group consults its bulk
+// coordinator, which is orphaned only once every call of the bulk has lost its waiters. finish
+// latches the result the commit reads, so it is stable once the load has finished; the counter
+// check covers a call whose finish has not run.
+func (g *loadGroup) isOrphaned() bool {
+	if g.bulk != nil {
+		return g.bulk.isOrphaned()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.orphaned || g.waiters == 0
 }
 
 func newCall[K comparable, V any](key K, isRefresh bool, base node.Node) *call[K, V] {
@@ -83,6 +251,13 @@ func newCall[K comparable, V any](key K, isRefresh bool, base node.Node) *call[K
 		base:      base,
 		done:      make(chan struct{}),
 	}
+	return c
+}
+
+// newLoadCall is newCall for a load that runs with g, which owns the call's lifecycle.
+func newLoadCall[K comparable, V any](key K, g *loadGroup) *call[K, V] {
+	c := newCall[K, V](key, false, nil)
+	c.group = g
 	return c
 }
 
@@ -123,12 +298,13 @@ func (c *call[K, V]) waitContext(ctx context.Context) error {
 	}
 }
 
-// failedForOwner reports whether c, which has finished, failed after the context of the caller
-// that ran it had ended. The error then most likely comes from that caller's cancellation or
-// deadline, which says nothing about the key, so a waiter with a live context loads the key
-// again rather than return it. Not every loader wraps context.Canceled into its error (an RPC
-// client may return its own status), so any failure counts, except the ones that come from the
-// key itself: not found, a panic and runtime.Goexit.
+// failedForOwner reports whether c, which has finished, failed after its load's last waiter had
+// left. The group's context is then cancelled, so an error most likely comes from that
+// cancellation, which says nothing about the key: a waiter with a live context that joined in
+// the meantime loads the key again rather than return it. Not every loader wraps
+// context.Canceled into its error (an RPC client may return its own status), so any failure
+// counts, except the ones that come from the key itself: not found, a panic and
+// runtime.Goexit.
 func (c *call[K, V]) failedForOwner() bool {
 	if !c.ownerCtxDone || c.err == nil || c.isNotFound || errors.Is(c.err, errLoaderExited) {
 		return false
@@ -210,9 +386,15 @@ func (g *group[K, V]) getCall(key K) *call[K, V] {
 }
 
 // startLoad registers a load of key, which a Get missed at nowNano, or returns the call already
-// registered for it. shouldLoad reports that the caller registered the call and must run it.
-func (g *group[K, V]) startLoad(key K, nowNano int64) (c *call[K, V], shouldLoad bool) {
-	return g.startCall(key, false, nil, nowNano)
+// registered for it. shouldLoad reports that the caller registered the call and must run it. A
+// new load gets a group, owned by that caller, whose context is detached from the caller's: the
+// load is shared with every Get that joins it and outlives any one of them.
+func (g *group[K, V]) startLoad(
+	key K,
+	nowNano int64,
+	ownerCtx context.Context,
+) (c *call[K, V], shouldLoad bool) {
+	return g.startCall(key, false, nil, nowNano, ownerCtx)
 }
 
 // startRefresh registers a refresh of key, whose node is base (nil if absent), or returns the call
@@ -223,10 +405,16 @@ func (g *group[K, V]) startLoad(key K, nowNano int64) (c *call[K, V], shouldLoad
 // current state (see isRefreshBase): a load, whose base is nil, never writes over a live value.
 // It is replaced rather than joined, and still completes for its own waiters.
 func (g *group[K, V]) startRefresh(key K, base node.Node) (c *call[K, V], shouldLoad bool) {
-	return g.startCall(key, true, base, 0)
+	return g.startCall(key, true, base, 0, context.Background())
 }
 
-func (g *group[K, V]) startCall(key K, isRefresh bool, base node.Node, nowNano int64) (c *call[K, V], shouldLoad bool) {
+func (g *group[K, V]) startCall(
+	key K,
+	isRefresh bool,
+	base node.Node,
+	nowNano int64,
+	ownerCtx context.Context,
+) (c *call[K, V], shouldLoad bool) {
 	// A refresh's base is the key's live node, read under its bucket lock, so a call started from
 	// the same base is not superseded. A committed call has already written its result, in place
 	// over that base, so a refresh that joined it would report that result without reloading it.
@@ -247,7 +435,11 @@ func (g *group[K, V]) startCall(key K, isRefresh bool, base node.Node, nowNano i
 			return prevCall
 		}
 		shouldLoad = true
-		return newCall[K, V](key, isRefresh, base)
+		if isRefresh {
+			return newCall[K, V](key, true, base)
+		}
+		// The caller owns the load: it is the group's first waiter and runs the load itself.
+		return newLoadCall[K, V](key, newLoadGroup(ownerCtx))
 	}), shouldLoad
 }
 
@@ -266,21 +458,30 @@ func (g *group[K, V]) superseded(c *call[K, V], nowNano int64) bool {
 }
 
 // adopt finishes c, which the caller registered, with a value that is already in the cache,
-// without loading it. The value, held by n, expires at expiresAt (see call.expiresAt).
+// without loading it. The value, held by n, expires at expiresAt (see call.expiresAt). The group
+// is finished as doCall would finish it: releasing the load's reference, ending the watcher and
+// recording whether the waiters had left.
 func (g *group[K, V]) adopt(c *call[K, V], value V, expiresAt int64, n node.Node) {
 	c.value = value
 	c.expiresAt, c.node = expiresAt, n
 	g.deleteCall(c)
+	if c.group != nil {
+		c.ownerCtxDone = c.group.finish()
+	}
 	c.cancel()
 }
 
 // doCall runs load for c, which the caller registered, and finishes c whatever happens, with a
 // panic or runtime.Goexit of load as its error. Everything that can panic runs after the defer
 // that finishes c: a panic between the registration and that defer would leave c registered,
-// and every later load of its key would wait for it. That includes detaching a refresh from the
-// cancellation of the request (a refresh outlives the read that asked for it), which panics on
-// a nil context, and the loader's method, which callers pass in a closure rather than as a method
-// value, since the method value of a nil loader panics where it is taken.
+// and every later load of its key would wait for it. That includes the loader's method, which
+// callers pass in a closure rather than as a method value, since the method value of a nil
+// loader panics where it is taken.
+//
+// A load runs with its group's context, detached from the context of the Get that started it:
+// the load is shared with its waiters and ends only when the last one leaves, or here when it
+// finishes. A refresh keeps the detached context it was registered with (context.WithoutCancel),
+// so that it outlives the read that asked for it.
 func (g *group[K, V]) doCall(
 	ctx context.Context,
 	c *call[K, V],
@@ -298,20 +499,37 @@ func (g *group[K, V]) doCall(
 
 		c.err = err
 		c.isNotFound = errors.Is(err, ErrNotFound)
+		if c.group != nil {
+			// The load's reference goes, and a group whose waiters had all left carries the
+			// cancellation its loader most likely failed with.
+			c.ownerCtxDone = c.group.finish()
+		} else if ctx != nil {
+			// A refresh given a nil context panics in WithoutCancel before it replaces ctx, so it
+			// is still nil here.
+			c.ownerCtxDone = ctx.Err() != nil
+		}
 		g.finish(c)
 	}()
 
-	if c.isRefresh {
+	// After the defer above, so that a nil context a refresh is given panics into it rather than
+	// escaping the task. A load runs with its group's context, detached from the context of the Get
+	// that started it; a refresh keeps the detached context it was registered with.
+	if c.group != nil {
+		ctx = c.group.loadCtx()
+	} else if c.isRefresh {
 		ctx = context.WithoutCancel(ctx)
 	}
+
 	c.value, err = load(ctx, c.key)
 	returned = true
-	c.ownerCtxDone = ctx.Err() != nil
 	return err
 }
 
 // doBulkCall is doCall for the calls of a bulk load, all loads or all refreshes. It also adds a
 // fake call for each key the loader returned without being asked for.
+//
+// The calls of a bulk load keep their own groups, linked to one bulk coordinator by the caller:
+// the bulk ends only when every Get and BulkGet waiting for any of its calls has left.
 func (g *group[K, V]) doBulkCall(
 	ctx context.Context,
 	callsInBulk map[K]*call[K, V],
@@ -323,6 +541,23 @@ func (g *group[K, V]) doBulkCall(
 	g.bulkLoads.Add(1)
 	defer g.bulkLoads.Add(-1)
 	invalidations := g.invalidations.Load()
+
+	// The coordinator is shared by the load's groups; take it before a fake call can be added.
+	var coordinator *bulkCoord
+	for _, cl := range callsInBulk {
+		if cl.group != nil && cl.group.bulk != nil {
+			coordinator = cl.group.bulk
+			break
+		}
+	}
+	// The coordinator is released after the calls are finished below: finishing it first would
+	// let a watcher leave a group whose call is not finished yet. Its orphan state, which a waiter
+	// reads through failedForOwner only once a call's done is closed, is written before that.
+	defer func() {
+		if coordinator != nil {
+			coordinator.finish()
+		}
+	}()
 
 	returned := false
 	defer func() {
@@ -367,6 +602,12 @@ func (g *group[K, V]) doBulkCall(
 						finishPanic = r
 					}
 				}()
+				// Write the orphan state before finish closes the call's done, so a waiter that
+				// wakes on it never reads ownerCtxDone before it is set. The coordinator is
+				// finished only afterwards, in the outer defer.
+				if coordinator != nil && cl.group != nil && cl.group.bulk == coordinator {
+					cl.ownerCtxDone = coordinator.isOrphaned()
+				}
 				g.finish(cl)
 			}()
 		}
@@ -383,7 +624,9 @@ func (g *group[K, V]) doBulkCall(
 		isRefresh = cl.isRefresh
 	}
 
-	if isRefresh {
+	if coordinator != nil {
+		ctx = coordinator.ctx
+	} else if isRefresh {
 		ctx = context.WithoutCancel(ctx)
 	}
 	res, err := bulkLoad(ctx, keys)
@@ -391,7 +634,9 @@ func (g *group[K, V]) doBulkCall(
 	ownerCtxDone := ctx.Err() != nil
 
 	for k, cl := range callsInBulk {
-		cl.ownerCtxDone = ownerCtxDone
+		if coordinator == nil {
+			cl.ownerCtxDone = ownerCtxDone
+		}
 		v, ok := res[k]
 		if ok {
 			cl.value = v
@@ -449,10 +694,6 @@ func (g *group[K, V]) finish(c *call[K, V]) {
 	finished = true
 	c.cancel()
 	g.publish(m)
-	if a := c.again; a != nil && a.successor != nil {
-		// not on this goroutine: the load's owner gave up, and the executor is user code
-		go a.submit(a.successor)
-	}
 }
 
 // authoritative reports whether the result of c may be written over prev, the key's entry when
@@ -460,16 +701,20 @@ func (g *group[K, V]) finish(c *call[K, V]) {
 //
 // A call is stale once a write or an invalidation has deleted it. It is also stale if its base
 // node was replaced, removed or has expired in the meantime, so a load, whose base is nil, never
-// writes over a live value. A key the bulk loader returned without being asked for was not
-// registered before the load, so a write during the load could not cancel it: it only fills a
-// gap, where the key has no live value and no load of its own, and only if no key has been
-// invalidated since the load started, since the value may have been read from the data source
-// before the invalidation.
+// writes over a live value. A load whose last waiter has left is orphaned and writes nothing
+// either: its result belongs to nobody, and a Get that joined it loads the key again. A key the
+// bulk loader returned without being asked for was not registered before the load, so a write
+// during the load could not cancel it: it only fills a gap, where the key has no live value and
+// no load of its own, and only if no key has been invalidated since the load started, since the
+// value may have been read from the data source before the invalidation.
 func (g *group[K, V]) authoritative(c *call[K, V], prev previous[K, V], nowNano int64) bool {
 	if c.isFake {
 		return !prev.live && g.getCall(c.key) == nil && g.invalidations.Load() == c.invalidations
 	}
-	return g.getCall(c.key) == c && isRefreshBase(c.base, prev.node, nowNano)
+	if g.getCall(c.key) != c || !isRefreshBase(c.base, prev.node, nowNano) {
+		return false
+	}
+	return c.group == nil || !c.group.isOrphaned()
 }
 
 // isRefreshBase reports whether current, the key's node when a refresh completes, is still the
@@ -534,21 +779,6 @@ func (g *group[K, V]) abandon(owned []*call[K, V], r any) {
 		g.deleteCall(cl)
 		cl.cancel()
 	}
-}
-
-// succeed registers a refresh of c's key, which has no live value, in place of c, a load that
-// is still registered, and returns it. It is called by commitCall under the key's bucket lock in
-// the cache's hash table, which a write or an invalidation of the key holds to cancel its calls:
-// the refresh starts from the state the load found, and every change after it cancels the
-// refresh, as it would have cancelled the load. finish then leaves the refresh registered, since
-// it deletes only c, and has it submitted (see loadAgain).
-func (g *group[K, V]) succeed(c *call[K, V]) *call[K, V] {
-	s := newCall[K, V](c.key, true, nil)
-	g.calls.Compute(c.key, func(*call[K, V]) *call[K, V] {
-		// c is the registered call: commitCall has checked it (authoritative)
-		return s
-	})
-	return s
 }
 
 func (g *group[K, V]) deleteCall(c *call[K, V]) (deleted bool) {

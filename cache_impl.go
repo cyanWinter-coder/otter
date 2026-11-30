@@ -743,20 +743,15 @@ func (c *cache[K, V]) doCompute(
 // been refreshed or replaced since the read, or the key is gone: there is nothing left to refresh,
 // and cl is nil. Without this, every read that saw the key stale before the first refresh
 // completed would reload it again.
-//
-// again is the manual refresh's way to run a refresh registered in place of a load it joins,
-// if the load fails for its owner's context (see loadAgain); it is nil for a refresh that a read
-// starts, which never joins a load.
 func (c *cache[K, V]) startRefresh(
 	key K,
 	isManual bool,
 	nowNano int64,
-	again func(s *call[K, V]),
 ) (cl *call[K, V], shouldLoad bool) {
 	// fast path: a read that saw a change does not find the calls the change cancelled. A call is
 	// joined only if it was started from the key's live node, or from an absent key that is
 	// still absent, and has not committed (see group.startRefresh); then it is not superseded
-	// either. A load is joined only under the lock, see call.again.
+	// either.
 	if cl := c.singleflight.getCall(key); cl != nil && cl.isRefresh && !cl.committed.Load() {
 		if n := c.getNodeQuietly(key, nowNano); cl.base == n && (n == nil || n.IsAlive()) {
 			return cl, false
@@ -775,9 +770,6 @@ func (c *cache[K, V]) startRefresh(
 			return current
 		}
 		cl, shouldLoad = c.singleflight.startRefresh(key, base)
-		if !shouldLoad && !cl.isRefresh && again != nil && cl.again == nil {
-			cl.again = &loadAgain[K, V]{submit: again}
-		}
 		return current
 	})
 	return cl, shouldLoad
@@ -809,15 +801,8 @@ func (c *cache[K, V]) refreshKey(
 		// and the read returns the value it found. submitRefresh has finished the call by then.
 		defer recoverCallback(c.logger, "Panicked while starting a refresh")
 	}
-	var again func(s *call[K, V])
-	if isManual {
-		again = func(s *call[K, V]) {
-			defer recoverCallback(c.logger, "Panicked while starting a refresh")
-			c.singleflight.submitRefresh([]*call[K, V]{s}, func() { c.refreshTask(ctx, s, loader, nil) })
-		}
-	}
 	nowNano := c.clock.NowNano()
-	cl, shouldLoad := c.startRefresh(key, isManual, nowNano, again)
+	cl, shouldLoad := c.startRefresh(key, isManual, nowNano)
 	if cl == nil {
 		return ch
 	}
@@ -828,7 +813,16 @@ func (c *cache[K, V]) refreshKey(
 		// every slot and block, and so would the task they wait for. A manual refresh waits in a
 		// goroutine of its own, and the error is logged by the call's owner.
 		if isManual {
+			// Joining a load's group keeps that load alive for the refresh, which no context
+			// cancels: the group is released when the call finishes. A refresh has no group.
+			group := cl.group
+			if group != nil {
+				group.join()
+			}
 			go func() {
+				if group != nil {
+					defer group.leave()
+				}
 				ch <- joinedResult(cl)
 			}()
 		}
@@ -927,20 +921,29 @@ func (c *cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, e
 }
 
 // loadOrJoin loads the value for key, which Get has not found, or waits for the load already
-// running for it. retry reports that the joined load failed for its owner's context while ctx
-// is live, so the key must be loaded again.
+// running for it. retry reports that the joined load's last waiter had left while it ran, so the
+// key must be loaded again.
+//
+// A load runs on a group detached from this Get's context: cancelling the context stops only
+// this Get's wait, never the shared load. The Get joins the group before it waits and leaves it
+// again on every return, so the group is cancelled only once its last waiter has gone.
 func (c *cache[K, V]) loadOrJoin(
 	ctx context.Context,
 	key K,
 	loader Loader[K, V],
 	nowNano int64,
 ) (value V, retry bool, err error) {
-	cl, shouldLoad := c.singleflight.startLoad(key, nowNano)
+	cl, shouldLoad := c.singleflight.startLoad(key, nowNano, ctx)
 	if shouldLoad {
+		// The caller owns the load and is its first waiter. It runs the loader on this goroutine,
+		// so it cannot leave the group itself while blocked inside it: a watcher leaves it when
+		// this context ends. The load's own reference, released in doCall, balances the group.
+		group := cl.group
+		group.watch(ctx, group.done)
 		// Re-check the map before loading. The getNode above runs before this
 		// call slot is claimed, so it can miss a value that a concurrently
 		// completing load publishes in between, leaving this caller to load the
-		// same value a second time. group.finish frees a call slot only after
+		// same value a second time. The call's finish frees the slot only after
 		// committing the value to the table, so winning the slot means any such
 		// value is already visible here; adopt it rather than loading it again. Quiet lookup: the
 		// getNode above already recorded the miss for this request.
@@ -964,6 +967,16 @@ func (c *cache[K, V]) loadOrJoin(
 		return cl.value, false, cl.err
 	}
 
+	// A waiter whose context has already ended neither waits nor keeps the group alive: a load
+	// whose last waiter is such a caller would be cancelled at once. A refresh has no group: it
+	// already runs detached from its requester and owns its own lifecycle.
+	if err := ctx.Err(); err != nil {
+		return zeroValue[V](), false, err
+	}
+	if group := cl.group; group != nil {
+		group.join()
+		defer group.leave()
+	}
 	if err := cl.waitContext(ctx); err != nil {
 		return zeroValue[V](), false, err
 	}
@@ -977,6 +990,9 @@ func (c *cache[K, V]) loadOrJoin(
 		return zeroValue[V](), true, nil
 	}
 	if cl.failedForOwner() && ctx.Err() == nil {
+		// Every waiter had left before the load failed, most likely because its group was
+		// cancelled: with a live context this Get loads the key again rather than take a failure
+		// that says nothing about it.
 		return zeroValue[V](), true, nil
 	}
 	return cl.value, false, cl.err
@@ -1012,14 +1028,6 @@ func (c *cache[K, V]) commitCall(cl *call[K, V]) mutation[K, V] {
 		if cl.err != nil {
 			// A failed load reports its error: no value of the key is involved. A failed refresh
 			// of an absent key leaves an expired node that it matched as it is.
-			if authoritative && cl.again != nil && cl.failedForOwner() {
-				// The failure comes from the context of the Get or BulkGet that ran the load and says
-				// nothing about the key, and a manual refresh, which no context cancels, waits
-				// for it: the refresh loads the key again, as a joined Get would. Registered here,
-				// the refresh starts from the state the load found and is cancelled by every
-				// change since the request, as the load would have been.
-				cl.again.successor = c.singleflight.succeed(cl)
-			}
 			if authoritative && cl.isRefresh && prev.live {
 				// A failed refresh of a live value keeps it, and a Get that joined the refresh
 				// after missing the key returns that value, as a hit would: the reload's error
@@ -1115,15 +1123,6 @@ func (c *cache[K, V]) bulkRefreshKeys(
 		// as in refreshKey
 		defer recoverCallback(c.logger, "Panicked while starting a refresh")
 	}
-	var again func(s *call[K, V])
-	if isManual {
-		again = func(s *call[K, V]) {
-			defer recoverCallback(c.logger, "Panicked while starting a refresh")
-			c.singleflight.submitRefresh([]*call[K, V]{s}, func() {
-				c.bulkRefreshTask(ctx, bulkLoader, map[K]*call[K, V]{s.key: s}, nil)
-			})
-		}
-	}
 	nowNano := c.clock.NowNano()
 	var (
 		toLoadCalls   map[K]*call[K, V]
@@ -1147,7 +1146,7 @@ func (c *cache[K, V]) bulkRefreshKeys(
 		}
 	}()
 	for i, key := range keys {
-		cl, shouldLoad := c.startRefresh(key, isManual, nowNano, again)
+		cl, shouldLoad := c.startRefresh(key, isManual, nowNano)
 		if shouldLoad {
 			owned = append(owned, cl)
 			if cl.base != nil {
@@ -1162,6 +1161,11 @@ func (c *cache[K, V]) bulkRefreshKeys(
 				toLoadCalls[key] = cl
 			}
 		} else if isManual {
+			// A manual bulk refresh keeps an in-flight load it joins alive, as a single manual
+			// refresh does; a refresh call has no group.
+			if cl.group != nil {
+				cl.group.join()
+			}
 			if foundCalls == nil {
 				foundCalls = make([]*call[K, V], 0, len(keys)-i)
 			}
@@ -1241,7 +1245,8 @@ func (c *cache[K, V]) bulkRefreshTask(
 
 // sendAfterJoined sends results to ch with the results of joined, calls that other loads or
 // refreshes own, appended once they have finished (see joinedResult). They are waited for in a
-// goroutine of its own, not in an executor task, for the reason given in refreshKey.
+// goroutine of its own, not in an executor task, for the reason given in refreshKey. The group
+// references a manual refresh took on its joined loads are released once each call finishes.
 func sendAfterJoined[K comparable, V any](ch chan<- []RefreshResult[K, V], results []RefreshResult[K, V], joined []*call[K, V]) {
 	if len(joined) == 0 {
 		ch <- results
@@ -1250,20 +1255,20 @@ func sendAfterJoined[K comparable, V any](ch chan<- []RefreshResult[K, V], resul
 	go func() {
 		for _, cl := range joined {
 			results = append(results, joinedResult(cl))
+			// The group reference this refresh took on joining the load is released once its call
+			// has finished.
+			if cl.group != nil {
+				cl.group.leave()
+			}
 		}
 		ch <- results
 	}()
 }
 
 // joinedResult waits for cl, a call that a manual refresh joined, and returns the result the
-// refresh reports: cl's, or that of the refresh registered in its place if cl is a load that
-// failed for its owner's context (see loadAgain).
+// refresh reports.
 func joinedResult[K comparable, V any](cl *call[K, V]) RefreshResult[K, V] {
 	cl.wait()
-	if a := cl.again; a != nil && a.successor != nil {
-		a.successor.wait()
-		return a.successor.refreshResult()
-	}
 	return cl.refreshResult()
 }
 
@@ -1346,9 +1351,9 @@ func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoad
 
 // bulkLoadOrJoin loads the values for misses, the keys BulkGet has not found, and waits for the
 // loads already running for some of them. It adds the loaded values to result and the errors of
-// joined loads to errsFromCalls. It returns the keys whose joined load failed for its owner's
-// context while ctx is live, which must be loaded again, and an error that ends BulkGet: the bulk
-// load failed or ctx is done.
+// joined loads to errsFromCalls. It returns the keys whose joined load was orphaned while it ran
+// (its last waiter had left), which must be loaded again, and an error that ends BulkGet: the
+// bulk load failed or ctx is done.
 func (c *cache[K, V]) bulkLoadOrJoin(
 	ctx context.Context,
 	misses map[K]*call[K, V],
@@ -1358,9 +1363,18 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 ) (map[K]*call[K, V], []error, error) {
 	nowNano := c.clock.NowNano()
 	var toLoadCalls map[K]*call[K, V]
+	// joinedGroups holds the groups of loads this BulkGet only waits for. They are joined here,
+	// before this BulkGet's own bulk loader runs, so that such a load is kept alive for the wait
+	// even while the bulk loader blocks; they are released once the calls have been waited for.
+	var joinedGroups []*loadGroup
+	defer func() {
+		for _, g := range joinedGroups {
+			g.leave()
+		}
+	}()
 	i := 0
 	for key := range misses {
-		cl, shouldLoad := c.singleflight.startLoad(key, nowNano)
+		cl, shouldLoad := c.singleflight.startLoad(key, nowNano, ctx)
 		if shouldLoad {
 			// Winning the call slot means that a value written before is visible, see Get.
 			if c.getNodeQuietly(key, nowNano) != nil {
@@ -1376,9 +1390,30 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 				toLoadCalls = make(map[K]*call[K, V], len(misses)-i)
 			}
 			toLoadCalls[key] = cl
+		} else if cl.group != nil {
+			// A load another caller runs: join its group now, before blocking in this BulkGet's
+			// own loader. A refresh call has no group and owns its own lifecycle.
+			cl.group.join()
+			joinedGroups = append(joinedGroups, cl.group)
 		}
 		misses[key] = cl
 		i++
+	}
+
+	// Every key this BulkGet loads keeps the group startLoad gave it; the groups are linked to one
+	// bulk coordinator, set once here before the loader runs and never replaced, so a concurrent
+	// BulkGet joining one of the calls races on nothing. The BulkGet is one waiter of each group:
+	// its refs are released by watchers when its context ends, since it runs the bulk loader itself
+	// and cannot leave while blocked inside it.
+	if len(toLoadCalls) > 0 {
+		groups := make([]*loadGroup, 0, len(toLoadCalls))
+		for _, cl := range toLoadCalls {
+			groups = append(groups, cl.group)
+		}
+		linkBulk(groups, ctx)
+		for _, g := range groups {
+			g.watch(ctx, g.done)
+		}
 	}
 
 	var loadErr error
@@ -1397,6 +1432,9 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 	var retry map[K]*call[K, V]
 	i = 0
 	for key, cl := range misses {
+		// Groups of calls this BulkGet did not load were joined during registration, above; its
+		// own calls' groups are linked and watched. A refresh has no group and owns its own
+		// lifecycle.
 		if err := cl.waitContext(ctx); err != nil {
 			return nil, errsFromCalls, err
 		}
